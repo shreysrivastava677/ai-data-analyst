@@ -9,8 +9,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy application code
 COPY app/ ./app/
 
-# Expose backend port
-EXPOSE 8000
+# Backend port will be assigned dynamically by Cloud Run
 
 # Run FastAPI as a non-root user
 RUN mkdir -p /app/data/uploads /app/data/artifacts \
@@ -18,4 +17,4 @@ RUN mkdir -p /app/data/uploads /app/data/artifacts \
     && chown -R appuser:appuser /app
 USER appuser
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8080}"]

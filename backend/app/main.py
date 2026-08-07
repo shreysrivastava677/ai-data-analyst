@@ -8,7 +8,7 @@ from app.core.errors import APIError
 import asyncio
 import logging
 from contextlib import asynccontextmanager, suppress
-from app.core.database import init_db, delete_expired_sessions
+from app.core.database import delete_expired_sessions
 from app.api import sessions, datasets, analysis
 from app.core.logging import setup_logging
 import time
@@ -26,7 +26,6 @@ async def cleanup_loop():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    init_db()
     cleanup_task = asyncio.create_task(cleanup_loop())
     
     try:
@@ -89,6 +88,20 @@ async def global_exception_handler(request: Request, exc: Exception):
 @app.get("/health")
 async def health_check():
     return {"status": "ok", "version": "1.0.0"}
+
+@app.get("/ready")
+async def ready_check():
+    from app.core.database import engine
+    from sqlalchemy import text
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return {"status": "ok"}
+    except Exception as e:
+        import logging
+        logging.error(f"Ready check failed: {e}")
+        from fastapi import HTTPException
+        raise HTTPException(status_code=503, detail="Database unavailable")
 
 @app.get("/api/config/auth")
 async def get_auth_config():

@@ -93,6 +93,10 @@ if "auth_required" not in st.session_state:
     except:
         st.session_state.auth_required = False
 
+# Try to get API key from Streamlit secrets first (for seamless deployment)
+if "APP_API_KEY" in st.secrets and st.session_state.api_key is None:
+    st.session_state.api_key = st.secrets["APP_API_KEY"]
+
 if st.session_state.auth_required and st.session_state.api_key is None:
     st.title("AI Data Analyst 🔒")
     st.info("Authentication required. Please enter your API Key to continue.")

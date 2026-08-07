@@ -12,32 +12,18 @@ if db_url.startswith("postgres://"):
     db_url = db_url.replace("postgres://", "postgresql://")
 
 connect_args = {"check_same_thread": False} if "sqlite" in db_url else {}
-engine = create_engine(db_url, connect_args=connect_args)
+
+engine = create_engine(
+    db_url, 
+    connect_args=connect_args,
+    pool_pre_ping=True,
+    pool_size=5,
+    max_overflow=2,
+    pool_recycle=300,
+)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
-def init_db():
-    with engine.begin() as conn:
-        # Sessions
-        conn.execute(text("""
-        CREATE TABLE IF NOT EXISTS sessions (
-            session_id TEXT PRIMARY KEY,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            expires_at TIMESTAMP
-        )
-        """))
-        
-        # Datasets
-        conn.execute(text("""
-        CREATE TABLE IF NOT EXISTS datasets (
-            dataset_id TEXT PRIMARY KEY,
-            session_id TEXT,
-            original_filename TEXT,
-            file_path TEXT,
-            schema_json TEXT,
-            profile_json TEXT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-        """))
+
 
 def get_db():
     db = SessionLocal()
@@ -55,17 +41,32 @@ def delete_expired_sessions():
         with engine.begin() as conn:
             # Select old datasets to delete their files
             old_datasets = conn.execute(
-                text("SELECT file_path FROM datasets WHERE created_at < :cutoff"),
+                text("SELECT storage_object_path FROM datasets WHERE created_at < :cutoff"),
                 {"cutoff": cutoff.isoformat()}
             ).mappings().fetchall()
             
             deleted_files = 0
+            storage_client = None
+            
             for row in old_datasets:
-                file_path = row["file_path"]
-                if file_path and os.path.exists(file_path):
+                file_path = row.get("storage_object_path")
+                if file_path:
                     try:
-                        os.remove(file_path)
-                        deleted_files += 1
+                        if file_path.startswith("gs://"):
+                            if not storage_client:
+                                from google.cloud import storage
+                                storage_client = storage.Client()
+                            parts = file_path[5:].split("/", 1)
+                            bucket_name = parts[0]
+                            blob_name = parts[1]
+                            bucket = storage_client.bucket(bucket_name)
+                            blob = bucket.blob(blob_name)
+                            if blob.exists():
+                                blob.delete()
+                                deleted_files += 1
+                        elif os.path.exists(file_path):
+                            os.remove(file_path)
+                            deleted_files += 1
                     except Exception as e:
                         logging.warning(f"Could not delete old file {file_path}: {e}")
                         

@@ -15,6 +15,10 @@ from app.tools.insights import generate_insights
 from app.query.compiler import compile_analysis_plan
 from app.query.policy import validate_sql
 from app.query.executor import execute_safe_query
+import tempfile
+import os
+from contextlib import contextmanager
+from google.cloud import storage
 
 router = APIRouter()
 
@@ -32,6 +36,35 @@ class QuickActionRequest(BaseModel):
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+@contextmanager
+def localize_datasets(dataset_map: dict[str, str]):
+    """Downloads GCS files to local temp files, yielding a new dataset map, and deletes them after."""
+    local_map = {}
+    temp_files = []
+    try:
+        storage_client = None
+        for did, path in dataset_map.items():
+            if path.startswith("gs://"):
+                if not storage_client:
+                    storage_client = storage.Client()
+                parts = path[5:].split("/", 1)
+                bucket_name = parts[0]
+                blob_name = parts[1]
+                bucket = storage_client.bucket(bucket_name)
+                blob = bucket.blob(blob_name)
+                fd, temp_path = tempfile.mkstemp(suffix=".csv")
+                os.close(fd)
+                blob.download_to_filename(temp_path)
+                local_map[did] = temp_path
+                temp_files.append(temp_path)
+            else:
+                local_map[did] = path
+        yield local_map
+    finally:
+        for temp_path in temp_files:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
 
 def _summarize_dataset(df: pd.DataFrame) -> dict:
     numeric_columns = df.select_dtypes(include="number").columns
@@ -241,7 +274,7 @@ def run_analysis(session_id: str, plan: AnalysisPlan, db: Session = Depends(get_
     """Execute a pre-built AnalysisPlan (no LLM call)."""
     # 1. Fetch datasets from session
     placeholders = ",".join(f":d{i}" for i in range(len(plan.dataset_ids)))
-    query = f"SELECT dataset_id, file_path, schema_json FROM datasets WHERE session_id = :sid AND dataset_id IN ({placeholders})"
+    query = f"SELECT dataset_id, storage_object_path, schema_json FROM datasets WHERE session_id = :sid AND dataset_id IN ({placeholders})"
 
     params = {"sid": session_id}
     for i, did in enumerate(plan.dataset_ids):
@@ -252,7 +285,7 @@ def run_analysis(session_id: str, plan: AnalysisPlan, db: Session = Depends(get_
     if len(datasets) != len(plan.dataset_ids):
         raise APIError(status_code=400, error_code="BAD_REQUEST", message="One or more datasets not found in this session.")
 
-    dataset_map = {row["dataset_id"]: row["file_path"] for row in datasets}
+    dataset_map = {row["dataset_id"]: row["storage_object_path"] for row in datasets}
 
     # Collect allowed columns from schema
     allowed_cols: set[str] = set()
@@ -261,57 +294,58 @@ def run_analysis(session_id: str, plan: AnalysisPlan, db: Session = Depends(get_
         for col_info in schema:
             allowed_cols.add(col_info["name"])
 
-    primary_dataset = dataset_map[plan.dataset_ids[0]]
-    sql, sql_params = compile_analysis_plan(plan, primary_dataset, allowed_cols)
-
-    try:
-        validated_sql = validate_sql(sql, allowed_paths={primary_dataset}, max_limit=5000)
-        result_df = execute_safe_query(validated_sql, sql_params)
-        records = result_df.to_dict(orient="records")
-        
-        warnings = []
-        if len(records) >= plan.limit:
-            warnings.append(f"Data was truncated to {plan.limit} rows. Consider refining your filters.")
+    with localize_datasets(dataset_map) as local_map:
+        primary_dataset = local_map[plan.dataset_ids[0]]
+        sql, sql_params = compile_analysis_plan(plan, local_map, allowed_cols)
+    
+        try:
+            validated_sql = validate_sql(sql, allowed_paths={primary_dataset}, max_limit=5000)
+            result_df = execute_safe_query(validated_sql, sql_params)
+            records = result_df.to_dict(orient="records")
             
-        chart = _select_chart(plan, len(records))
-        
-        # Pie chart truncation
-        if chart and chart["chart_type"] == "pie" and len(records) > 15:
-            warnings.append("Pie chart data was grouped into 'Other' because there were too many categories.")
-            x_col = chart["x"]
-            y_col = chart["y"]
-            
-            top_records = records[:14]
-            other_records = records[14:]
-            try:
-                other_sum = sum(float(r.get(y_col) or 0) for r in other_records)
+            warnings = []
+            if len(records) >= plan.limit:
+                warnings.append(f"Data was truncated to {plan.limit} rows. Consider refining your filters.")
                 
-                # Create the 'Other' record
-                other_record = {k: None for k in records[0].keys()}
-                other_record[x_col] = "Other"
-                other_record[y_col] = other_sum
-                
-                records = top_records + [other_record]
-            except (ValueError, TypeError):
-                pass # Skip if y_col isn't cleanly summable
+            chart = _select_chart(plan, len(records))
             
-        return {
-            "sql": validated_sql,
-            "pandas": _generate_pandas_code(plan),
-            "chart": chart,
-            "preview_rows": records,
-            "row_count": len(records),
-            "warnings": warnings,
-        }
-    except ValueError as ve:
-        raise APIError(status_code=400, error_code="BAD_REQUEST", message="Your request could not be processed due to a validation error.")
+            # Pie chart truncation
+            if chart and chart["chart_type"] == "pie" and len(records) > 15:
+                warnings.append("Pie chart data was grouped into 'Other' because there were too many categories.")
+                x_col = chart["x"]
+                y_col = chart["y"]
+                
+                top_records = records[:14]
+                other_records = records[14:]
+                try:
+                    other_sum = sum(float(r.get(y_col) or 0) for r in other_records)
+                    
+                    # Create the 'Other' record
+                    other_record = {k: None for k in records[0].keys()}
+                    other_record[x_col] = "Other"
+                    other_record[y_col] = other_sum
+                    
+                    records = top_records + [other_record]
+                except (ValueError, TypeError):
+                    pass # Skip if y_col isn't cleanly summable
+                
+            return {
+                "sql": validated_sql,
+                "pandas": _generate_pandas_code(plan),
+                "chart": chart,
+                "preview_rows": records,
+                "row_count": len(records),
+                "warnings": warnings,
+            }
+        except ValueError as ve:
+            raise APIError(status_code=400, error_code="BAD_REQUEST", message="Your request could not be processed due to a validation error.")
 
 
 @router.post("/{session_id}/ask")
 def ask_question(session_id: str, req: AskRequest, db: Session = Depends(get_db)):
     """Accept a natural-language question, plan via LLM, compile & execute."""
     placeholders = ",".join(f":d{i}" for i in range(len(req.dataset_ids)))
-    query = f"SELECT dataset_id, file_path, schema_json FROM datasets WHERE session_id = :sid AND dataset_id IN ({placeholders})"
+    query = f"SELECT dataset_id, storage_object_path, schema_json FROM datasets WHERE session_id = :sid AND dataset_id IN ({placeholders})"
 
     params = {"sid": session_id}
     for i, did in enumerate(req.dataset_ids):
@@ -327,7 +361,7 @@ def ask_question(session_id: str, req: AskRequest, db: Session = Depends(get_db)
     allowed_cols: set[str] = set()
 
     for row in datasets:
-        dataset_map[row["dataset_id"]] = row["file_path"]
+        dataset_map[row["dataset_id"]] = row["storage_object_path"]
         schema = json.loads(row["schema_json"])
         dataset_schemas.append({
             "dataset_id": row["dataset_id"],
@@ -351,92 +385,93 @@ def ask_question(session_id: str, req: AskRequest, db: Session = Depends(get_db)
                 plan.dataset_ids = list(valid_ids)
 
             # Compile and Execute
-            primary_dataset = dataset_map[plan.dataset_ids[0]]
-            
-            if plan.intent.value == "anomaly":
-                df = pd.read_csv(primary_dataset)
-                findings = detect_anomalies(df, plan)
-                answer_text = "Anomaly Detection Results:\n"
-                if findings:
-                    for f_item in findings:
-                        answer_text += f"- {f_item['description']}\n"
-                else:
-                    answer_text += "No significant anomalies detected."
-                    
-                return {
-                    "plan": plan.model_dump(),
-                    "sql": "-- Executed via Python Anomaly Tool",
-                    "pandas": "# Used IQR statistical method",
-                    "chart": None,
-                    "answer": answer_text,
-                    "preview_rows": findings,
-                    "row_count": len(findings),
-                }
-                    
-            elif plan.intent.value == "insights":
-                df = pd.read_csv(primary_dataset)
-                findings = generate_insights(df, plan)
-                answer_text = "Business Insights:\n"
-                if findings:
-                    for f_item in findings:
-                        answer_text += f"- {f_item['description']}\n"
-                else:
-                    answer_text += "No clear insights could be generated."
-                    
-                return {
-                    "plan": plan.model_dump(),
-                    "sql": "-- Executed via Python Insights Tool",
-                    "pandas": "# Used deterministic calculation",
-                    "chart": None,
-                    "answer": answer_text,
-                    "preview_rows": findings,
-                    "row_count": len(findings),
-                }
-
-            else:
-                sql, sql_params = compile_analysis_plan(plan, dataset_map, allowed_cols)
-            
-                allowed_paths = {dataset_map[did] for did in plan.dataset_ids if did in dataset_map}
-                validated_sql = validate_sql(sql, allowed_paths=allowed_paths, max_limit=5000)
-                result_df = execute_safe_query(validated_sql, sql_params)
-                records = result_df.to_dict(orient="records")
-        
-                answer_text = _generate_answer_text(plan, records, req.question)
+            with localize_datasets(dataset_map) as local_map:
+                primary_dataset = local_map[plan.dataset_ids[0]]
                 
-                warnings = []
-                if len(records) >= plan.limit:
-                    warnings.append(f"Data was truncated to {plan.limit} rows. Consider refining your filters.")
-                    
-                chart = _select_chart(plan, len(records))
+                if plan.intent.value == "anomaly":
+                    df = pd.read_csv(primary_dataset)
+                    findings = detect_anomalies(df, plan)
+                    answer_text = "Anomaly Detection Results:\n"
+                    if findings:
+                        for f_item in findings:
+                            answer_text += f"- {f_item['description']}\n"
+                    else:
+                        answer_text += "No significant anomalies detected."
+                        
+                    return {
+                        "plan": plan.model_dump(),
+                        "sql": "-- Executed via Python Anomaly Tool",
+                        "pandas": "# Used IQR statistical method",
+                        "chart": None,
+                        "answer": answer_text,
+                        "preview_rows": findings,
+                        "row_count": len(findings),
+                    }
+                        
+                elif plan.intent.value == "insights":
+                    df = pd.read_csv(primary_dataset)
+                    findings = generate_insights(df, plan)
+                    answer_text = "Business Insights:\n"
+                    if findings:
+                        for f_item in findings:
+                            answer_text += f"- {f_item['description']}\n"
+                    else:
+                        answer_text += "No clear insights could be generated."
+                        
+                    return {
+                        "plan": plan.model_dump(),
+                        "sql": "-- Executed via Python Insights Tool",
+                        "pandas": "# Used deterministic calculation",
+                        "chart": None,
+                        "answer": answer_text,
+                        "preview_rows": findings,
+                        "row_count": len(findings),
+                    }
+    
+                else:
+                    sql, sql_params = compile_analysis_plan(plan, local_map, allowed_cols)
                 
-                # Pie chart truncation
-                if chart and chart["chart_type"] == "pie" and len(records) > 15:
-                    warnings.append("Pie chart data was grouped into 'Other' because there were too many categories.")
-                    x_col = chart["x"]
-                    y_col = chart["y"]
+                    allowed_paths = {local_map[did] for did in plan.dataset_ids if did in local_map}
+                    validated_sql = validate_sql(sql, allowed_paths=allowed_paths, max_limit=5000)
+                    result_df = execute_safe_query(validated_sql, sql_params)
+                    records = result_df.to_dict(orient="records")
+            
+                    answer_text = _generate_answer_text(plan, records, req.question)
                     
-                    top_records = records[:14]
-                    other_records = records[14:]
+                    warnings = []
+                    if len(records) >= plan.limit:
+                        warnings.append(f"Data was truncated to {plan.limit} rows. Consider refining your filters.")
+                        
+                    chart = _select_chart(plan, len(records))
                     
-                    try:
-                        other_sum = sum(float(r.get(y_col) or 0) for r in other_records)
-                        other_record = {k: None for k in records[0].keys()}
-                        other_record[x_col] = "Other"
-                        other_record[y_col] = other_sum
-                        records = top_records + [other_record]
-                    except (ValueError, TypeError):
-                        pass
-        
-                return {
-                    "plan": plan.model_dump(),
-                    "sql": validated_sql,
-                    "pandas": _generate_pandas_code(plan),
-                    "chart": chart,
-                    "answer": answer_text,
-                    "preview_rows": records,
-                    "row_count": len(records),
-                    "warnings": warnings,
-                }
+                    # Pie chart truncation
+                    if chart and chart["chart_type"] == "pie" and len(records) > 15:
+                        warnings.append("Pie chart data was grouped into 'Other' because there were too many categories.")
+                        x_col = chart["x"]
+                        y_col = chart["y"]
+                        
+                        top_records = records[:14]
+                        other_records = records[14:]
+                        
+                        try:
+                            other_sum = sum(float(r.get(y_col) or 0) for r in other_records)
+                            other_record = {k: None for k in records[0].keys()}
+                            other_record[x_col] = "Other"
+                            other_record[y_col] = other_sum
+                            records = top_records + [other_record]
+                        except (ValueError, TypeError):
+                            pass
+            
+                    return {
+                        "plan": plan.model_dump(),
+                        "sql": validated_sql,
+                        "pandas": _generate_pandas_code(plan),
+                        "chart": chart,
+                        "answer": answer_text,
+                        "preview_rows": records,
+                        "row_count": len(records),
+                        "warnings": warnings,
+                    }
                 
         except Exception as e:
             last_error = e
@@ -464,18 +499,20 @@ def ask_question(session_id: str, req: AskRequest, db: Session = Depends(get_db)
 def quick_analysis(session_id: str, req: QuickActionRequest, db: Session = Depends(get_db)):
     """Handle deterministic quick actions like summary, trend, and anomaly."""
     
-    query = "SELECT file_path FROM datasets WHERE session_id = :sid AND dataset_id = :did"
+    query = "SELECT storage_object_path FROM datasets WHERE session_id = :sid AND dataset_id = :did"
     row = db.execute(text(query), {"sid": session_id, "did": req.dataset_id}).mappings().fetchone()
     
     if not row:
         raise APIError(status_code=400, error_code="BAD_REQUEST", message="Dataset not found.")
         
-    file_path = row["file_path"]
+    file_path = row["storage_object_path"]
     
-    try:
-        df = pd.read_csv(file_path)
-    except Exception as e:
-        raise APIError(status_code=500, error_code="INTERNAL_SERVER_ERROR", message=f"Failed to read dataset: {str(e)}")
+    with localize_datasets({req.dataset_id: file_path}) as local_map:
+        local_path = local_map[req.dataset_id]
+        try:
+            df = pd.read_csv(local_path)
+        except Exception as e:
+            raise APIError(status_code=500, error_code="INTERNAL_SERVER_ERROR", message=f"Failed to read dataset: {str(e)}")
 
     if req.action == "summary":
         return _summarize_dataset(df)

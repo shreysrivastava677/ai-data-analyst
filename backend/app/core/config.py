@@ -23,11 +23,12 @@ class Settings(BaseSettings):
     
     # Application limits
     MAX_FILES_PER_SESSION: int = 5
-    MAX_FILE_SIZE_MB: int = 50
+    MAX_FILE_SIZE_MB: int = 25
     SESSION_TTL_HOURS: int = 24
     QUERY_TIMEOUT_SECONDS: int = 10
     
     # Storage
+    DATASET_BUCKET: str = ""
     database_url: str = "sqlite:////app/data/analyst.db"
     upload_dir: Path = Path("/app/data/uploads")
     artifact_dir: Path = Path("/app/data/artifacts")
