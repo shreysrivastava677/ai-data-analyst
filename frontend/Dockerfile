@@ -16,4 +16,4 @@ EXPOSE 8501
 RUN useradd -m appuser && chown -R appuser:appuser /app
 USER appuser
 
-CMD ["sh", "-c", "streamlit run app.py --server.address=0.0.0.0 --server.port=${PORT:-8501} --server.enableCORS=false --server.enableXsrfProtection=false"]
+CMD ["sh", "-c", "streamlit run app.py --server.address=0.0.0.0 --server.port=${PORT:-8501} --server.enableCORS=false --server.enableXsrfProtection=false --server.fileWatcherType=none"]
