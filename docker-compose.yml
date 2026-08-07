@@ -1,0 +1,31 @@
+version: '3.8'
+
+services:
+  backend:
+    build:
+      context: ./backend
+    ports:
+      - "8000:8000"
+    environment:
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-${GOOGLE_API_KEY}}
+      - GOOGLE_API_KEY=${GOOGLE_API_KEY:-${GEMINI_API_KEY}}
+      - DATABASE_URL=sqlite:////app/data/analyst.db
+      - UPLOAD_DIR=/app/data/uploads
+    volumes:
+      - analyst_data:/app/data
+    restart: unless-stopped
+      
+  frontend:
+    build:
+      context: ./frontend
+    ports:
+      - "8501:8501"
+    environment:
+      - BACKEND_URL=http://backend:8000
+    restart: unless-stopped
+    depends_on:
+      - backend
+
+volumes:
+  analyst_data:
+    name: ai_analyst_data

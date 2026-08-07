@@ -1,0 +1,18 @@
+fastapi==0.111.0
+uvicorn==0.30.1
+pydantic==2.7.4
+pydantic-settings==2.3.4
+duckdb==1.0.0
+sqlalchemy==2.0.31
+psycopg2-binary==2.9.9
+python-multipart==0.0.9
+google-genai==1.0.0
+pandas==2.2.2
+sqlglot==25.5.0
+
+# Typing & Testing & Linting
+mypy==1.10.0
+pytest==8.2.2
+pytest-asyncio==0.23.7
+ruff==0.5.0
+httpx==0.27.0

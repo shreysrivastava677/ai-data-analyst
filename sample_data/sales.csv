@@ -1,0 +1,17 @@
+transaction_id,date,region,product_category,revenue,units_sold
+1,2023-01-15,North,Electronics,1200.50,2
+2,2023-01-16,South,Clothing,450.00,5
+3,2023-01-17,East,Electronics,850.00,1
+4,2023-01-18,West,Home & Garden,320.75,3
+5,2023-01-19,North,Clothing,210.00,2
+6,2023-01-20,South,Electronics,1500.00,2
+7,2023-01-21,East,Home & Garden,150.25,1
+8,2023-01-22,West,Electronics,950.00,1
+9,2023-01-23,North,Home & Garden,600.00,4
+10,2023-01-24,South,Clothing,320.50,3
+11,2023-01-25,East,Electronics,2100.00,3
+12,2023-01-26,West,Clothing,180.00,2
+13,2023-01-27,North,Electronics,750.25,1
+14,2023-01-28,South,Home & Garden,420.00,2
+15,2023-01-29,East,Clothing,550.00,4
+16,2023-01-30,West,Home & Garden,290.50,2
