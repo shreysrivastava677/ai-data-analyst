@@ -97,11 +97,7 @@ if "auth_required" not in st.session_state:
 if st.session_state.api_key is None:
     st.session_state.api_key = os.environ.get("APP_API_KEY")
 
-try:
-    if "APP_API_KEY" in st.secrets and st.session_state.api_key is None:
-        st.session_state.api_key = st.secrets["APP_API_KEY"]
-except Exception:
-    pass
+
 
 if st.session_state.auth_required and st.session_state.api_key is None:
     st.title("AI Data Analyst 🔒")
