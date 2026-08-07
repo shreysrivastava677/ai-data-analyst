@@ -19,4 +19,4 @@ RUN mkdir -p /app/data/uploads /app/data/artifacts \
     && chown -R appuser:appuser /app
 USER appuser
 
-CMD ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8080}"]
+CMD ["sh", "-c", "PYTHONPATH=/app alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8080}"]
