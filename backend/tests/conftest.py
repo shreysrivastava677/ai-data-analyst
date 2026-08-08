@@ -1,31 +1,82 @@
-"""Shared test fixtures — initializes an isolated test database."""
+"""Shared fixtures for the current SQLAlchemy-based persistence layer."""
+
+from pathlib import Path
 
 import pytest
-from pathlib import Path
-from app.core import database, config
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
+
+from app.core import config, database
 
 
 @pytest.fixture(autouse=True, scope="session")
 def test_environment(tmp_path_factory):
-    """Set up isolated test database and session directories.
+    """Use an isolated SQLite database and upload directory for tests."""
+    test_root = tmp_path_factory.mktemp("ai-data-analyst")
+    database_path = test_root / "analyst.db"
+    upload_dir = test_root / "uploads"
+    artifact_dir = test_root / "artifacts"
+    upload_dir.mkdir()
+    artifact_dir.mkdir()
 
-    The FastAPI `on_event("startup")` handler that calls `init_db()` does NOT
-    fire when using a bare `TestClient(app)` (only fires inside a
-    `with TestClient(app)` context manager).  Rather than restructuring every
-    test, we explicitly initialise the DB here in a session-scoped fixture.
+    database_url = f"sqlite:///{database_path}"
+    config.settings.database_url = database_url
+    config.settings.upload_dir = Path(upload_dir)
+    config.settings.artifact_dir = Path(artifact_dir)
+    config.settings.DATASET_BUCKET = ""
+    config.settings.APP_API_KEY = ""
 
-    We also redirect DATA_DIR / SESSIONS_DIR to temp directories so tests
-    never touch the dev database.
-    """
-    test_data_dir = tmp_path_factory.mktemp("data")
-    test_sessions_dir = tmp_path_factory.mktemp("sessions")
+    database.engine.dispose()
+    test_engine = create_engine(
+        database_url,
+        connect_args={"check_same_thread": False},
+    )
+    database.engine = test_engine
+    database.SessionLocal = sessionmaker(
+        autocommit=False,
+        autoflush=False,
+        bind=test_engine,
+    )
 
-    # Redirect storage to temp dirs
-    config.settings.DATA_DIR = str(test_data_dir)
-    config.settings.SESSIONS_DIR = str(test_sessions_dir)
+    with test_engine.begin() as connection:
+        connection.execute(
+            text(
+                """
+                CREATE TABLE sessions (
+                    session_id VARCHAR(36) PRIMARY KEY,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    expires_at DATETIME
+                )
+                """
+            )
+        )
+        connection.execute(
+            text(
+                """
+                CREATE TABLE datasets (
+                    dataset_id VARCHAR(36) PRIMARY KEY,
+                    session_id VARCHAR(36),
+                    original_filename VARCHAR(255),
+                    storage_object_path TEXT,
+                    size_bytes BIGINT,
+                    schema_json TEXT,
+                    profile_json TEXT,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY(session_id) REFERENCES sessions(session_id)
+                )
+                """
+            )
+        )
 
-    # Point the database module at the temp path and create tables
-    database.db_path = test_data_dir / "metadata.db"
-    database.init_db()
+    yield
 
+    test_engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def clean_database():
+    """Prevent records created by one test from leaking into another."""
+    with database.engine.begin() as connection:
+        connection.execute(text("DELETE FROM datasets"))
+        connection.execute(text("DELETE FROM sessions"))
     yield

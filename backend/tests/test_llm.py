@@ -1,14 +1,18 @@
 """Tests for the LLM planner and SQL compiler with mocked Gemini responses."""
 
-import json
-import os
-import sqlite3
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app.contracts.analysis import AnalysisPlan, MetricSpec, FilterSpec, SortSpec, Intent, Aggregation
+from app.contracts.analysis import (
+    AnalysisPlan,
+    MetricSpec,
+    FilterSpec,
+    SortSpec,
+    Intent,
+    Aggregation,
+)
 from app.main import app
 
 
@@ -18,6 +22,7 @@ client = TestClient(app)
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
+
 
 @pytest.fixture
 def session_with_dataset():
@@ -51,6 +56,7 @@ def session_with_dataset():
 # Planner unit tests (mocked LLM)
 # ---------------------------------------------------------------------------
 
+
 class TestPlannerWithMockedLLM:
     """Test that generate_plan correctly calls the adapter and parses the result."""
 
@@ -59,7 +65,11 @@ class TestPlannerWithMockedLLM:
         mock_plan = AnalysisPlan(
             intent=Intent.aggregate,
             dataset_ids=["ds-123"],
-            metrics=[MetricSpec(column="revenue", aggregation=Aggregation.sum, alias="total_revenue")],
+            metrics=[
+                MetricSpec(
+                    column="revenue", aggregation=Aggregation.sum, alias="total_revenue"
+                )
+            ],
             dimensions=["region"],
             sort=[SortSpec(field="total_revenue", direction="desc")],
             limit=100,
@@ -68,7 +78,9 @@ class TestPlannerWithMockedLLM:
 
         from app.llm.planner import generate_plan
 
-        result = generate_plan("Total revenue by region?", [{"dataset_id": "ds-123", "schema": []}])
+        result = generate_plan(
+            "Total revenue by region?", [{"dataset_id": "ds-123", "schema": []}]
+        )
 
         assert isinstance(result, AnalysisPlan)
         assert result.intent == Intent.aggregate
@@ -85,7 +97,9 @@ class TestPlannerWithMockedLLM:
 
         from app.llm.planner import generate_plan
 
-        schema = [{"dataset_id": "ds-1", "schema": [{"name": "revenue", "type": "float64"}]}]
+        schema = [
+            {"dataset_id": "ds-1", "schema": [{"name": "revenue", "type": "float64"}]}
+        ]
         generate_plan("anything", schema)
 
         # Verify the system message contains the schema
@@ -100,6 +114,7 @@ class TestPlannerWithMockedLLM:
 # SQL compiler tests (via /analyze endpoint, no LLM)
 # ---------------------------------------------------------------------------
 
+
 class TestSQLCompiler:
     """Test the SQL compiler via the /analyze endpoint with pre-built plans."""
 
@@ -108,7 +123,9 @@ class TestSQLCompiler:
         plan = {
             "intent": "aggregate",
             "dataset_ids": [dataset_id],
-            "metrics": [{"column": "revenue", "aggregation": "sum", "alias": "total_revenue"}],
+            "metrics": [
+                {"column": "revenue", "aggregation": "sum", "alias": "total_revenue"}
+            ],
             "dimensions": ["region"],
             "sort": [{"field": "total_revenue", "direction": "desc"}],
         }
@@ -125,7 +142,13 @@ class TestSQLCompiler:
         plan = {
             "intent": "aggregate",
             "dataset_ids": [dataset_id],
-            "metrics": [{"column": "product_category", "aggregation": "count_distinct", "alias": "num_categories"}],
+            "metrics": [
+                {
+                    "column": "product_category",
+                    "aggregation": "count_distinct",
+                    "alias": "num_categories",
+                }
+            ],
             "dimensions": ["region"],
         }
         resp = client.post(f"/api/analysis/{session_id}/analyze", json=plan)
@@ -140,7 +163,9 @@ class TestSQLCompiler:
         plan = {
             "intent": "aggregate",
             "dataset_ids": [dataset_id],
-            "metrics": [{"column": "revenue", "aggregation": "sum", "alias": "total_revenue"}],
+            "metrics": [
+                {"column": "revenue", "aggregation": "sum", "alias": "total_revenue"}
+            ],
             "dimensions": ["region"],
             "filters": [{"column": "region", "operator": "eq", "value": "North"}],
         }
@@ -156,7 +181,9 @@ class TestSQLCompiler:
         plan = {
             "intent": "compare",
             "dataset_ids": [dataset_id],
-            "metrics": [{"column": "revenue", "aggregation": "avg", "alias": "avg_revenue"}],
+            "metrics": [
+                {"column": "revenue", "aggregation": "avg", "alias": "avg_revenue"}
+            ],
             "dimensions": ["region"],
             "filters": [{"column": "region", "operator": "in", "value": "North,South"}],
         }
@@ -171,7 +198,9 @@ class TestSQLCompiler:
         plan = {
             "intent": "rank",
             "dataset_ids": [dataset_id],
-            "metrics": [{"column": "revenue", "aggregation": "sum", "alias": "total_revenue"}],
+            "metrics": [
+                {"column": "revenue", "aggregation": "sum", "alias": "total_revenue"}
+            ],
             "dimensions": ["region"],
             "sort": [{"field": "total_revenue", "direction": "desc"}],
             "limit": 2,
@@ -210,6 +239,7 @@ class TestSQLCompiler:
 # /ask endpoint tests (mocked LLM)
 # ---------------------------------------------------------------------------
 
+
 class TestAskEndpoint:
     """Test the full /ask pipeline with a mocked LLM planner."""
 
@@ -220,7 +250,11 @@ class TestAskEndpoint:
         mock_planner.return_value = AnalysisPlan(
             intent=Intent.aggregate,
             dataset_ids=[dataset_id],
-            metrics=[MetricSpec(column="revenue", aggregation=Aggregation.sum, alias="total_revenue")],
+            metrics=[
+                MetricSpec(
+                    column="revenue", aggregation=Aggregation.sum, alias="total_revenue"
+                )
+            ],
             dimensions=["region"],
             sort=[SortSpec(field="total_revenue", direction="desc")],
             limit=100,
@@ -247,7 +281,11 @@ class TestAskEndpoint:
         mock_planner.return_value = AnalysisPlan(
             intent=Intent.aggregate,
             dataset_ids=["wrong-id"],
-            metrics=[MetricSpec(column="revenue", aggregation=Aggregation.sum, alias="total_revenue")],
+            metrics=[
+                MetricSpec(
+                    column="revenue", aggregation=Aggregation.sum, alias="total_revenue"
+                )
+            ],
             dimensions=["region"],
         )
 
@@ -265,14 +303,21 @@ class TestAskEndpoint:
         mock_planner.return_value = AnalysisPlan(
             intent=Intent.compare,
             dataset_ids=[dataset_id],
-            metrics=[MetricSpec(column="revenue", aggregation=Aggregation.avg, alias="avg_revenue")],
+            metrics=[
+                MetricSpec(
+                    column="revenue", aggregation=Aggregation.avg, alias="avg_revenue"
+                )
+            ],
             dimensions=["region"],
             filters=[FilterSpec(column="region", operator="in", value="North,South")],
         )
 
         resp = client.post(
             f"/api/analysis/{session_id}/ask",
-            json={"question": "Compare North vs South revenue", "dataset_ids": [dataset_id]},
+            json={
+                "question": "Compare North vs South revenue",
+                "dataset_ids": [dataset_id],
+            },
         )
         assert resp.status_code == 200
         data = resp.json()

@@ -13,8 +13,8 @@ An intelligent, autonomous Data Analyst application powered by FastAPI, Streamli
 - **Frontend**: Streamlit (Python 3.11)
 - **Backend API**: FastAPI (Python 3.11)
 - **Data Engine**: DuckDB (In-memory analytical execution)
-- **State Management**: SQLite (Session and schema tracking)
-- **LLM Provider**: Google Gemini (`gemini-1.5-flash` or `pro`)
+- **State Management**: SQLite locally; PostgreSQL/Neon for cloud deployments
+- **LLM Provider**: Google Gemini (`gemini-3.1-flash-lite` by default)
 
 ## 🛠️ Quick Start (Docker)
 
@@ -28,8 +28,13 @@ The easiest way to run the AI Data Analyst is using Docker Compose.
 Before launching the containers, create a `.env` file in the root directory and add your API key:
 
 ```text
-GOOGLE_API_KEY=your-api-key-here
+GEMINI_API_KEY=your-api-key-here
+APP_API_KEY=replace-with-a-long-random-shared-key
+LLM_MODEL=gemini-3.1-flash-lite
 ```
+
+`APP_API_KEY` is shared by the frontend and backend. It is not the Gemini key.
+For cloud deployments, store both values in the platform's secret manager.
 
 Docker Compose will automatically read this `.env` file when starting the services.
 

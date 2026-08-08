@@ -19,6 +19,7 @@ logs:
 
 test:
 	cd backend && pytest tests/
+	python -m unittest discover -s frontend/tests -v
 
 format:
 	cd backend && ruff format app/ tests/

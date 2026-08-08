@@ -8,7 +8,8 @@ import uuid
 st.set_page_config(page_title="AI Data Analyst", page_icon="📊", layout="wide")
 
 # Custom CSS for Premium Aesthetics
-st.markdown("""
+st.markdown(
+    """
 <style>
     /* Hide default Streamlit branding */
     #MainMenu {visibility: hidden;}
@@ -20,9 +21,84 @@ st.markdown("""
         font-family: 'Inter', sans-serif !important;
     }
 </style>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
 BACKEND_URL = os.environ.get("BACKEND_URL", "http://localhost:8000")
+
+
+def render_chart(chart_spec, records):
+    """Render a validated backend chart specification."""
+    if not chart_spec or not records:
+        return
+
+    try:
+        chart_type = chart_spec["chart_type"]
+        dataframe = pd.DataFrame(records)
+        common = {
+            "x": chart_spec["x"],
+            "title": chart_spec.get("title", "Analysis chart"),
+        }
+
+        if chart_type == "line":
+            figure = px.line(
+                dataframe,
+                y=chart_spec["y"],
+                color=chart_spec.get("color"),
+                **common,
+            )
+        elif chart_type == "bar":
+            figure = px.bar(
+                dataframe,
+                y=chart_spec["y"],
+                color=chart_spec.get("color"),
+                **common,
+            )
+        elif chart_type == "scatter":
+            figure = px.scatter(
+                dataframe,
+                y=chart_spec["y"],
+                color=chart_spec.get("color"),
+                **common,
+            )
+        elif chart_type == "pie":
+            figure = px.pie(
+                dataframe,
+                names=chart_spec["x"],
+                values=chart_spec["y"],
+                title=common["title"],
+            )
+        elif chart_type == "histogram":
+            figure = px.histogram(
+                dataframe,
+                y=chart_spec.get("y"),
+                color=chart_spec.get("color"),
+                **common,
+            )
+        else:
+            st.warning(f"Unsupported chart type: {chart_type}")
+            return
+
+        st.plotly_chart(figure, use_container_width=True)
+    except (KeyError, TypeError, ValueError) as exc:
+        st.warning(f"Could not render chart: {exc}")
+
+
+def render_result_table(records, download_key):
+    """Render result rows and a stable CSV download button."""
+    if not records:
+        return
+
+    st.dataframe(records, use_container_width=True, hide_index=True)
+    csv_data = pd.DataFrame(records).to_csv(index=False)
+    st.download_button(
+        "📥 Download CSV",
+        data=csv_data,
+        file_name="results.csv",
+        mime="text/csv",
+        key=download_key,
+    )
 
 
 def check_backend_health():
@@ -57,28 +133,42 @@ if "view_mode" not in st.session_state:
 if "api_key" not in st.session_state:
     st.session_state.api_key = None
 
+
 def get_auth_headers():
     if st.session_state.api_key:
         return {"X-API-Key": st.session_state.api_key}
     return {}
 
+
 def refresh_datasets():
     if st.session_state.session_id:
         try:
-            resp = requests.get(f"{BACKEND_URL}/api/datasets/{st.session_state.session_id}", headers=get_auth_headers(), timeout=5)
+            resp = requests.get(
+                f"{BACKEND_URL}/api/datasets/{st.session_state.session_id}",
+                headers=get_auth_headers(),
+                timeout=5,
+            )
             if resp.status_code == 200:
                 st.session_state.datasets = resp.json()["datasets"]
-                
+
                 valid_ids = [d["dataset_id"] for d in st.session_state.datasets]
                 if st.session_state.dataset_id not in valid_ids and valid_ids:
                     st.session_state.dataset_id = valid_ids[0]
-                    
-                active_ds = next((d for d in st.session_state.datasets if d["dataset_id"] == st.session_state.dataset_id), None)
+
+                active_ds = next(
+                    (
+                        d
+                        for d in st.session_state.datasets
+                        if d["dataset_id"] == st.session_state.dataset_id
+                    ),
+                    None,
+                )
                 if active_ds:
                     st.session_state.dataset_schema = active_ds["schema"]
                     st.session_state.dataset_filename = active_ds["original_filename"]
         except requests.RequestException:
             pass
+
 
 # Sidebar for Upload
 
@@ -90,7 +180,7 @@ if "auth_required" not in st.session_state:
             st.session_state.auth_required = resp.json()["auth_required"]
         else:
             st.session_state.auth_required = False
-    except:
+    except requests.RequestException:
         st.session_state.auth_required = False
 
 # Try to get API key from OS environment or Streamlit secrets
@@ -98,18 +188,21 @@ if st.session_state.api_key is None:
     st.session_state.api_key = os.environ.get("APP_API_KEY")
 
 
-
 if st.session_state.auth_required and st.session_state.api_key is None:
     st.title("AI Data Analyst 🔒")
     st.info("Authentication required. Please enter your API Key to continue.")
-    
+
     with st.form("login_form"):
         api_key = st.text_input("API Key", type="password")
         submitted = st.form_submit_button("Login")
-        
+
         if submitted:
             try:
-                resp = requests.post(f"{BACKEND_URL}/api/sessions/", headers={"X-API-Key": api_key}, timeout=5)
+                resp = requests.post(
+                    f"{BACKEND_URL}/api/sessions/",
+                    headers={"X-API-Key": api_key},
+                    timeout=5,
+                )
                 if resp.status_code == 200:
                     st.session_state.api_key = api_key
                     st.session_state.session_id = resp.json()["session_id"]
@@ -120,7 +213,7 @@ if st.session_state.auth_required and st.session_state.api_key is None:
                     st.error("Failed to authenticate.")
             except Exception as e:
                 st.error(f"Network error: {e}")
-                
+
     st.stop()
 
 with st.sidebar:
@@ -134,11 +227,17 @@ with st.sidebar:
         # Initialize session if needed
         if not st.session_state.session_id:
             try:
-                resp = requests.post(f"{BACKEND_URL}/api/sessions/", headers=get_auth_headers())
+                resp = requests.post(
+                    f"{BACKEND_URL}/api/sessions/",
+                    headers=get_auth_headers(),
+                    timeout=15,
+                )
                 if resp.status_code == 200:
                     st.session_state.session_id = resp.json()["session_id"]
                 else:
-                    st.error(f"Failed to create session. Status: {resp.status_code}, Response: {resp.text}")
+                    st.error(
+                        f"Failed to create session. Status: {resp.status_code}, Response: {resp.text}"
+                    )
             except requests.RequestException as e:
                 st.error(f"Failed to create session: {e}")
 
@@ -151,11 +250,20 @@ with st.sidebar:
                 uploaded_file = st.file_uploader("Upload CSV File", type=["csv"])
 
                 if uploaded_file:
-                    already_uploaded = any(d["original_filename"] == uploaded_file.name for d in st.session_state.datasets)
+                    already_uploaded = any(
+                        d["original_filename"] == uploaded_file.name
+                        for d in st.session_state.datasets
+                    )
                     if not already_uploaded:
                         with st.spinner("Uploading and profiling..."):
                             try:
-                                files = {"file": (uploaded_file.name, uploaded_file.getvalue(), "text/csv")}
+                                files = {
+                                    "file": (
+                                        uploaded_file.name,
+                                        uploaded_file.getvalue(),
+                                        "text/csv",
+                                    )
+                                }
                                 resp = requests.post(
                                     f"{BACKEND_URL}/api/datasets/{st.session_state.session_id}/upload",
                                     files=files,
@@ -178,22 +286,29 @@ with st.sidebar:
             if st.session_state.datasets:
                 st.divider()
                 st.subheader("🗃️ Active Dataset")
-                
-                dataset_options = {d["dataset_id"]: d["original_filename"] for d in st.session_state.datasets}
+
+                dataset_options = {
+                    d["dataset_id"]: d["original_filename"]
+                    for d in st.session_state.datasets
+                }
                 valid_ids = list(dataset_options.keys())
-                current_idx = valid_ids.index(st.session_state.dataset_id) if st.session_state.dataset_id in valid_ids else 0
-                
+                current_idx = (
+                    valid_ids.index(st.session_state.dataset_id)
+                    if st.session_state.dataset_id in valid_ids
+                    else 0
+                )
+
                 def on_dataset_change():
                     st.session_state.dataset_id = st.session_state.dataset_selector
                     refresh_datasets()
-                    
+
                 selected_id = st.selectbox(
                     "Select dataset for analysis",
                     options=valid_ids,
                     index=current_idx,
                     format_func=lambda x: dataset_options[x],
                     key="dataset_selector",
-                    on_change=on_dataset_change
+                    on_change=on_dataset_change,
                 )
 
                 st.json(st.session_state.dataset_schema)
@@ -210,7 +325,9 @@ with st.sidebar:
 # Main Interface
 st.title("AI Data Analyst 📊")
 
-view_mode = st.radio("View Mode", ["Chat", "Dashboard"], horizontal=True, key="view_mode_radio")
+view_mode = st.radio(
+    "View Mode", ["Chat", "Dashboard"], horizontal=True, key="view_mode_radio"
+)
 st.session_state.view_mode = view_mode
 
 if st.session_state.view_mode == "Dashboard":
@@ -221,25 +338,14 @@ if st.session_state.view_mode == "Dashboard":
         for idx, item in enumerate(st.session_state.dashboard_items):
             with st.container():
                 st.markdown(f"### {item.get('question', f'Item {idx+1}')}")
-                
-                # Chart
-                if item.get("chart") and item.get("data"):
-                    cs = item["chart"]
-                    cdf = pd.DataFrame(item["data"])
-                    try:
-                        if cs["chart_type"] == "line": fig = px.line(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                        elif cs["chart_type"] == "bar": fig = px.bar(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                        elif cs["chart_type"] == "scatter": fig = px.scatter(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                        elif cs["chart_type"] == "pie": fig = px.pie(cdf, names=cs["x"], values=cs["y"], title=cs["title"])
-                        elif cs["chart_type"] == "histogram": fig = px.histogram(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                        else: fig = None
-                        if fig: st.plotly_chart(fig, use_container_width=True)
-                    except Exception as e:
-                        st.warning(f"Could not render chart: {e}")
+
+                render_chart(item.get("chart"), item.get("data"))
 
                 # Data table
                 if item.get("data"):
-                    st.dataframe(item["data"], use_container_width=True, hide_index=True)
+                    st.dataframe(
+                        item["data"], use_container_width=True, hide_index=True
+                    )
 
                 if st.button("🗑️ Remove", key=f"remove_dash_{idx}"):
                     st.session_state.dashboard_items.pop(idx)
@@ -261,11 +367,11 @@ else:
     if len(st.session_state.messages) == 0:
         st.markdown("### Quick Start")
         col1, col2, col3, col4 = st.columns(4)
-        
+
         def run_quick_action(action, prompt_text):
             st.session_state.pending_quick_action = action
             st.session_state.initial_prompt = prompt_text
-            
+
         if col1.button("📊 Show me a summary of this data"):
             run_quick_action("summary", "Show me a summary of this data")
             st.rerun()
@@ -281,7 +387,8 @@ else:
         st.divider()
 
     # Display Chat History
-    for msg in st.session_state.messages:
+    for message_index, msg in enumerate(st.session_state.messages):
+        message_id = msg.get("message_id", f"history_{message_index}")
         with st.chat_message(msg["role"]):
             if msg["role"] == "user":
                 st.write(msg["content"])
@@ -289,26 +396,11 @@ else:
                 # Answer text
                 if "answer" in msg and msg["answer"]:
                     st.markdown(msg["answer"])
-                # Chart
-                if "chart" in msg and msg["chart"] and "data" in msg and msg["data"]:
-                    cs = msg["chart"]
-                    cdf = pd.DataFrame(msg["data"])
-                    try:
-                        if cs["chart_type"] == "line": fig = px.line(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                        elif cs["chart_type"] == "bar": fig = px.bar(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                        elif cs["chart_type"] == "scatter": fig = px.scatter(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                        elif cs["chart_type"] == "pie": fig = px.pie(cdf, names=cs["x"], values=cs["y"], title=cs["title"])
-                        elif cs["chart_type"] == "histogram": fig = px.histogram(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                        else: fig = None
-                        if fig: st.plotly_chart(fig, use_container_width=True)
-                    except Exception as e:
-                        st.warning(f"Could not render chart: {e}")
+                render_chart(msg.get("chart"), msg.get("data"))
 
                 # Data table
                 if "data" in msg and msg["data"]:
-                    st.dataframe(msg["data"], use_container_width=True, hide_index=True)
-                    csv = pd.DataFrame(msg["data"]).to_csv(index=False)
-                    st.download_button("📥 Download CSV", data=csv, file_name="results.csv", mime="text/csv", key=f"dl_{id(msg)}")
+                    render_result_table(msg["data"], f"download_{message_id}")
                 # SQL
                 if "sql" in msg and msg["sql"]:
                     with st.expander("🔍 View Generated SQL"):
@@ -328,16 +420,28 @@ else:
                 # Error
                 if "error" in msg and msg["error"]:
                     st.error(msg["error"])
-                
+
                 # Pin to Dashboard
-                if "answer" in msg and not "error" in msg:
-                    if st.button("📌 Pin to Dashboard", key=f"pin_{id(msg)}"):
-                        st.session_state.dashboard_items.append({
-                            "question": st.session_state.messages[st.session_state.messages.index(msg)-1]["content"] if st.session_state.messages.index(msg) > 0 else "Analysis",
-                            "answer": msg.get("answer"),
-                            "chart": msg.get("chart"),
-                            "data": msg.get("data")
-                        })
+                if "answer" in msg and "error" not in msg:
+                    if st.button("📌 Pin to Dashboard", key=f"pin_{message_id}"):
+                        previous_question = next(
+                            (
+                                item["content"]
+                                for item in reversed(
+                                    st.session_state.messages[:message_index]
+                                )
+                                if item["role"] == "user"
+                            ),
+                            "Analysis",
+                        )
+                        st.session_state.dashboard_items.append(
+                            {
+                                "question": previous_question,
+                                "answer": msg.get("answer"),
+                                "chart": msg.get("chart"),
+                                "data": msg.get("data"),
+                            }
+                        )
                         st.success("Pinned to Dashboard!")
 
     # Chat Input
@@ -345,10 +449,16 @@ else:
     if st.session_state.initial_prompt:
         prompt = st.session_state.initial_prompt
         st.session_state.initial_prompt = None
-        
+
     if prompt:
         # Add user message
-        st.session_state.messages.append({"role": "user", "content": prompt})
+        st.session_state.messages.append(
+            {
+                "message_id": uuid.uuid4().hex,
+                "role": "user",
+                "content": prompt,
+            }
+        )
         with st.chat_message("user"):
             st.write(prompt)
 
@@ -366,9 +476,13 @@ else:
                         history = []
                         for m in st.session_state.messages[:-1]:
                             if m["role"] == "user":
-                                history.append({"role": "user", "content": m["content"]})
+                                history.append(
+                                    {"role": "user", "content": m["content"]}
+                                )
                             elif m["role"] == "assistant" and "answer" in m:
-                                history.append({"role": "assistant", "content": m["answer"]})
+                                history.append(
+                                    {"role": "assistant", "content": m["answer"]}
+                                )
 
                         payload = {
                             "question": prompt,
@@ -377,36 +491,31 @@ else:
                         }
                         url = f"{BACKEND_URL}/api/analysis/{st.session_state.session_id}/ask"
 
-                    resp = requests.post(url, json=payload, headers=get_auth_headers(), timeout=90)
+                    resp = requests.post(
+                        url, json=payload, headers=get_auth_headers(), timeout=90
+                    )
                     resp.raise_for_status()
-                    
+
                     data = resp.json()
-                    answer_text = data.get("answer", f"Analysis complete ({data.get('row_count', 0)} rows).")
+                    answer_text = data.get(
+                        "answer",
+                        f"Analysis complete ({data.get('row_count', 0)} rows).",
+                    )
+                    response_message_id = uuid.uuid4().hex
                     st.markdown(answer_text)
 
-                    if data.get("chart") and data.get("preview_rows"):
-                        cs = data["chart"]
-                        cdf = pd.DataFrame(data["preview_rows"])
-                        try:
-                            if cs["chart_type"] == "line": fig = px.line(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                            elif cs["chart_type"] == "bar": fig = px.bar(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                            elif cs["chart_type"] == "scatter": fig = px.scatter(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                            elif cs["chart_type"] == "pie": fig = px.pie(cdf, names=cs["x"], values=cs["y"], title=cs["title"])
-                            elif cs["chart_type"] == "histogram": fig = px.histogram(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                            else: fig = None
-                            if fig: st.plotly_chart(fig, use_container_width=True)
-                        except Exception as e:
-                            st.warning(f"Could not render chart: {e}")
+                    render_chart(data.get("chart"), data.get("preview_rows"))
 
                     if data.get("preview_rows"):
-                        st.dataframe(data["preview_rows"], use_container_width=True, hide_index=True)
-                        csv = pd.DataFrame(data["preview_rows"]).to_csv(index=False)
-                        st.download_button("📥 Download CSV", data=csv, file_name="results.csv", mime="text/csv")
+                        render_result_table(
+                            data["preview_rows"],
+                            f"download_{response_message_id}",
+                        )
 
                     if data.get("sql"):
                         with st.expander("🔍 View Generated SQL"):
                             st.code(data["sql"], language="sql")
-                        
+
                     if data.get("pandas"):
                         with st.expander("🐼 View Pandas Code"):
                             st.code(data["pandas"], language="python")
@@ -414,22 +523,25 @@ else:
                     if "plan" in data and data["plan"]:
                         with st.expander("📋 View Analysis Plan"):
                             st.json(data["plan"])
-                            
+
                     if "warnings" in data and data["warnings"]:
                         for w in data["warnings"]:
                             st.warning(w)
 
                     # Save to history
-                    st.session_state.messages.append({
-                        "role": "assistant",
-                        "answer": answer_text,
-                        "sql": data.get("sql"),
-                        "pandas": data.get("pandas"),
-                        "chart": data.get("chart"),
-                        "data": data.get("preview_rows", []),
-                        "plan": data.get("plan"),
-                        "warnings": data.get("warnings", []),
-                    })
+                    st.session_state.messages.append(
+                        {
+                            "message_id": response_message_id,
+                            "role": "assistant",
+                            "answer": answer_text,
+                            "sql": data.get("sql"),
+                            "pandas": data.get("pandas"),
+                            "chart": data.get("chart"),
+                            "data": data.get("preview_rows", []),
+                            "plan": data.get("plan"),
+                            "warnings": data.get("warnings", []),
+                        }
+                    )
                 except requests.exceptions.HTTPError as e:
                     error_msg = "An error occurred."
                     try:
@@ -438,13 +550,31 @@ else:
                             error_msg = err_data["detail"]["message"]
                         elif "message" in err_data:
                             error_msg = err_data["message"]
-                    except:
+                    except (TypeError, ValueError):
                         pass
                     st.error(f"Analysis failed: {error_msg}")
-                    st.session_state.messages.append({"role": "assistant", "error": f"Analysis failed: {error_msg}"})
+                    st.session_state.messages.append(
+                        {
+                            "message_id": uuid.uuid4().hex,
+                            "role": "assistant",
+                            "error": f"Analysis failed: {error_msg}",
+                        }
+                    )
                 except requests.RequestException as e:
                     st.error(f"❌ Network error: {e}")
-                    st.session_state.messages.append({"role": "assistant", "error": f"Network error: {e}"})
+                    st.session_state.messages.append(
+                        {
+                            "message_id": uuid.uuid4().hex,
+                            "role": "assistant",
+                            "error": f"Network error: {e}",
+                        }
+                    )
                 except Exception as e:
                     st.error(f"Analysis failed: {e}")
-                    st.session_state.messages.append({"role": "assistant", "error": f"Analysis failed: {e}"})
+                    st.session_state.messages.append(
+                        {
+                            "message_id": uuid.uuid4().hex,
+                            "role": "assistant",
+                            "error": f"Analysis failed: {e}",
+                        }
+                    )
