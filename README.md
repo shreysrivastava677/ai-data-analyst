@@ -37,7 +37,7 @@ flowchart LR
 | Component | Responsibility |
 | --- | --- |
 | `frontend/` | Streamlit chat, uploads, tables, and charts |
-| `backend/` | FastAPI endpoints, sessions, query planning, and execution |
+| `backend/` | FastAPI endpoints, sessions, query planning, and execution |\n| `scripts/gcp/` | Optional Google Cloud setup and deployment helpers |
 | PostgreSQL / SQLite | Session and dataset persistence |
 | DuckDB | Sandboxed analytical SQL execution |
 | Google Gemini | Schema-aware analysis planning |
@@ -123,7 +123,7 @@ CI runs Ruff, backend tests, and frontend resilience tests for every pull reques
 
 ### Google Cloud Run
 
-The `setup_gcp.*` and `deploy_gcp.*` scripts provide Bash and PowerShell workflows for Google Cloud setup and deployment.
+Run the Bash or PowerShell helpers from the repository root. See [`scripts/gcp/README.md`](scripts/gcp/README.md) for prerequisites, secrets, setup, and deployment commands.
 
 ## Security and data handling
 
