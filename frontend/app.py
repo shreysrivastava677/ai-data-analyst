@@ -22,7 +22,12 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-BACKEND_URL = os.environ.get("BACKEND_URL", "http://localhost:8000").rstrip("/")
+RAW_BACKEND_URL = os.environ.get("BACKEND_URL", "http://localhost:8000").strip()
+# Render exposes RENDER_EXTERNAL_HOSTNAME without a URL scheme. Local Docker
+# and Cloud Run provide complete URLs, so keep those unchanged.
+if "://" not in RAW_BACKEND_URL:
+    RAW_BACKEND_URL = f"https://{RAW_BACKEND_URL}"
+BACKEND_URL = RAW_BACKEND_URL.rstrip("/")
 # This is a server-to-server credential. In production it must be injected into
 # both the frontend and backend services; it is never sent to the browser.
 SERVER_API_KEY = os.environ.get("APP_API_KEY", "").strip() or None
