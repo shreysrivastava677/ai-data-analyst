@@ -22,6 +22,7 @@ services:
       - "8501:8501"
     environment:
       - BACKEND_URL=http://backend:8000
+      - APP_API_KEY=${APP_API_KEY:-}
     restart: unless-stopped
     depends_on:
       - backend

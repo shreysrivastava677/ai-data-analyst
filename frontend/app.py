@@ -22,20 +22,57 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-BACKEND_URL = os.environ.get("BACKEND_URL", "http://localhost:8000")
+BACKEND_URL = os.environ.get("BACKEND_URL", "http://localhost:8000").rstrip("/")
+# This is a server-to-server credential. In production it must be injected into
+# both the frontend and backend services; it is never sent to the browser.
+SERVER_API_KEY = os.environ.get("APP_API_KEY", "").strip() or None
+
+
+def get_persisted_session_id():
+    """Restore the opaque backend session after a browser/WebSocket reconnect."""
+    raw_session_id = st.query_params.get("session")
+    if isinstance(raw_session_id, list):
+        raw_session_id = raw_session_id[0] if raw_session_id else None
+
+    if not raw_session_id:
+        return None
+
+    try:
+        return str(uuid.UUID(str(raw_session_id)))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def persist_session_id(session_id):
+    if session_id:
+        st.query_params["session"] = session_id
+    elif "session" in st.query_params:
+        del st.query_params["session"]
 
 
 def check_backend_health():
     try:
-        response = requests.get(f"{BACKEND_URL}/health", timeout=2)
+        # Cloud Run/Render instances may need a few seconds to wake up.
+        response = requests.get(f"{BACKEND_URL}/health", timeout=(3, 12))
         return response.status_code == 200
     except requests.RequestException:
         return False
 
 
+def fetch_auth_required():
+    """Return True/False, or None while the backend is unavailable."""
+    try:
+        response = requests.get(f"{BACKEND_URL}/api/config/auth", timeout=(3, 12))
+        if response.status_code == 200:
+            return bool(response.json().get("auth_required"))
+    except (requests.RequestException, ValueError):
+        pass
+    return None
+
+
 # Session State Initialization
 if "session_id" not in st.session_state:
-    st.session_state.session_id = None
+    st.session_state.session_id = get_persisted_session_id()
 if "dataset_id" not in st.session_state:
     st.session_state.dataset_id = None
 if "dataset_schema" not in st.session_state:
@@ -55,7 +92,22 @@ if "dashboard_items" not in st.session_state:
 if "view_mode" not in st.session_state:
     st.session_state.view_mode = "Chat"
 if "api_key" not in st.session_state:
-    st.session_state.api_key = None
+    st.session_state.api_key = SERVER_API_KEY
+elif not st.session_state.api_key and SERVER_API_KEY:
+    # Repopulate the credential if Streamlit kept partial state during a
+    # reconnect. The environment remains stable across Streamlit reruns.
+    st.session_state.api_key = SERVER_API_KEY
+
+
+def clear_active_session(clear_messages=False):
+    st.session_state.session_id = None
+    st.session_state.dataset_id = None
+    st.session_state.dataset_schema = None
+    st.session_state.dataset_filename = None
+    st.session_state.datasets = []
+    if clear_messages:
+        st.session_state.messages = []
+    persist_session_id(None)
 
 def get_auth_headers():
     if st.session_state.api_key:
@@ -77,27 +129,28 @@ def refresh_datasets():
                 if active_ds:
                     st.session_state.dataset_schema = active_ds["schema"]
                     st.session_state.dataset_filename = active_ds["original_filename"]
+                return "ok"
+            if resp.status_code == 404:
+                clear_active_session()
+                return "expired"
+            if resp.status_code == 401:
+                return "unauthorized"
         except requests.RequestException:
-            pass
+            return "unavailable"
+    return "empty"
 
 # Sidebar for Upload
 
 # Login Screen
 if "auth_required" not in st.session_state:
-    try:
-        resp = requests.get(f"{BACKEND_URL}/api/config/auth", timeout=2)
-        if resp.status_code == 200:
-            st.session_state.auth_required = resp.json()["auth_required"]
-        else:
-            st.session_state.auth_required = False
-    except:
-        st.session_state.auth_required = False
-
-# Try to get API key from OS environment or Streamlit secrets
-if st.session_state.api_key is None:
-    st.session_state.api_key = os.environ.get("APP_API_KEY")
-
-
+    auth_required = fetch_auth_required()
+    if auth_required is None:
+        st.title("AI Data Analyst 📊")
+        st.warning("The backend is starting or temporarily unavailable.")
+        if st.button("Retry connection", type="primary"):
+            st.rerun()
+        st.stop()
+    st.session_state.auth_required = auth_required
 
 if st.session_state.auth_required and st.session_state.api_key is None:
     st.title("AI Data Analyst 🔒")
@@ -113,6 +166,7 @@ if st.session_state.auth_required and st.session_state.api_key is None:
                 if resp.status_code == 200:
                     st.session_state.api_key = api_key
                     st.session_state.session_id = resp.json()["session_id"]
+                    persist_session_id(st.session_state.session_id)
                     st.rerun()
                 elif resp.status_code == 401:
                     st.error("Invalid API Key")
@@ -134,9 +188,19 @@ with st.sidebar:
         # Initialize session if needed
         if not st.session_state.session_id:
             try:
-                resp = requests.post(f"{BACKEND_URL}/api/sessions/", headers=get_auth_headers())
+                resp = requests.post(
+                    f"{BACKEND_URL}/api/sessions/",
+                    headers=get_auth_headers(),
+                    timeout=(3, 15),
+                )
                 if resp.status_code == 200:
                     st.session_state.session_id = resp.json()["session_id"]
+                    persist_session_id(st.session_state.session_id)
+                elif resp.status_code == 401:
+                    st.error(
+                        "Frontend/backend API-key mismatch. Redeploy both services "
+                        "with the same APP_API_KEY secret."
+                    )
                 else:
                     st.error(f"Failed to create session. Status: {resp.status_code}, Response: {resp.text}")
             except requests.RequestException as e:
@@ -145,7 +209,15 @@ with st.sidebar:
         if st.session_state.session_id:
             # Refresh if we have a session but datasets is empty (page reload)
             if not st.session_state.datasets:
-                refresh_datasets()
+                refresh_status = refresh_datasets()
+                if refresh_status == "expired":
+                    st.warning("Your previous session expired. A new session will be created.")
+                    st.rerun()
+                elif refresh_status == "unauthorized":
+                    st.error(
+                        "Frontend/backend API-key mismatch. Redeploy both services "
+                        "with the same APP_API_KEY secret."
+                    )
 
             if len(st.session_state.datasets) < 5:
                 uploaded_file = st.file_uploader("Upload CSV File", type=["csv"])
@@ -199,12 +271,7 @@ with st.sidebar:
                 st.json(st.session_state.dataset_schema)
 
                 if st.button("🗑️ Clear All Datasets"):
-                    st.session_state.session_id = None
-                    st.session_state.dataset_id = None
-                    st.session_state.dataset_schema = None
-                    st.session_state.dataset_filename = None
-                    st.session_state.datasets = []
-                    st.session_state.messages = []
+                    clear_active_session(clear_messages=True)
                     st.rerun()
 
 # Main Interface
@@ -434,12 +501,25 @@ else:
                     error_msg = "An error occurred."
                     try:
                         err_data = e.response.json()
-                        if "detail" in err_data and "message" in err_data["detail"]:
-                            error_msg = err_data["detail"]["message"]
+                        detail = err_data.get("detail")
+                        if isinstance(detail, dict) and detail.get("message"):
+                            error_msg = detail["message"]
+                        elif isinstance(detail, str):
+                            error_msg = detail
                         elif "message" in err_data:
                             error_msg = err_data["message"]
                     except:
                         pass
+
+                    if e.response.status_code == 401:
+                        error_msg = (
+                            "Frontend/backend API-key mismatch. Redeploy both services "
+                            "with the same APP_API_KEY secret."
+                        )
+                    elif e.response.status_code == 404 or "dataset" in error_msg.lower() and "not found" in error_msg.lower():
+                        clear_active_session()
+                        error_msg = "Your session expired. Please upload the CSV again."
+
                     st.error(f"Analysis failed: {error_msg}")
                     st.session_state.messages.append({"role": "assistant", "error": f"Analysis failed: {error_msg}"})
                 except requests.RequestException as e:

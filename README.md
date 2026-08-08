@@ -29,9 +29,12 @@ Before launching the containers, create a `.env` file in the root directory and 
 
 ```text
 GOOGLE_API_KEY=your-api-key-here
+APP_API_KEY=use-a-long-random-value-here
 ```
 
 Docker Compose will automatically read this `.env` file when starting the services.
+The same `APP_API_KEY` is injected into the frontend and backend as a
+server-to-server credential, so users are not prompted again after a reconnect.
 
 ### 3. Launch the Stack
 From the root directory of this repository, run:
