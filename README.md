@@ -1,6 +1,6 @@
 # AI Data Analyst 📊
 
-An intelligent, autonomous Data Analyst application powered by FastAPI, Streamlit, and Google Gemini. Upload your CSV files and ask natural-language questions to generate SQL queries, Pandas insights, and interactive Plotly charts securely and instantaneously.
+An AI-powered CSV analytics platform built with FastAPI, Streamlit, DuckDB, PostgreSQL, and Google Gemini. Upload a CSV, ask natural-language questions, and receive data summaries, SQL-backed answers, Pandas insights, and interactive Plotly charts.
 
 ## 🌐 Live Demo
 
