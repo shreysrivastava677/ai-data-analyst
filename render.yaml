@@ -34,3 +34,5 @@ services:
           name: ai-data-analyst-backend
           type: web
           envVarKey: RENDER_EXTERNAL_URL
+      - key: APP_API_KEY
+        value: "render-secure-key-change-me"
