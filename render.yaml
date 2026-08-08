@@ -4,7 +4,7 @@ services:
   # ----------------------------------------------------
   - type: web
     name: ai-data-analyst-backend
-    env: docker
+    runtime: docker
     dockerContext: ./backend
     dockerfilePath: ./backend/Dockerfile
     plan: free
@@ -22,7 +22,7 @@ services:
   # ----------------------------------------------------
   - type: web
     name: ai-data-analyst-frontend
-    env: docker
+    runtime: docker
     dockerContext: ./frontend
     dockerfilePath: ./frontend/Dockerfile
     plan: free
