@@ -4,6 +4,9 @@ import os
 import pandas as pd
 import plotly.express as px
 import uuid
+import time
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 st.set_page_config(page_title="AI Data Analyst", page_icon="📊", layout="wide")
 
@@ -32,6 +35,24 @@ BACKEND_URL = RAW_BACKEND_URL.rstrip("/")
 # both the frontend and backend services; it is never sent to the browser.
 SERVER_API_KEY = os.environ.get("APP_API_KEY", "").strip() or None
 
+HTTP = requests.Session()
+HTTP.mount(
+    "https://",
+    HTTPAdapter(
+        max_retries=Retry(
+            total=2,
+            connect=2,
+            read=0,
+            status=2,
+            backoff_factor=0.8,
+            status_forcelist=(502, 503, 504),
+            allowed_methods=frozenset({"GET", "HEAD"}),
+            raise_on_status=False,
+        )
+    ),
+)
+HTTP.mount("http://", HTTP.adapters["https://"])
+
 
 def get_persisted_session_id():
     """Restore the opaque backend session after a browser/WebSocket reconnect."""
@@ -57,8 +78,9 @@ def persist_session_id(session_id):
 
 def check_backend_health():
     try:
-        # Cloud Run/Render instances may need a few seconds to wake up.
-        response = requests.get(f"{BACKEND_URL}/health", timeout=(3, 12))
+        # Readiness verifies the database and storage, whereas /health only
+        # proves that the process is alive.
+        response = HTTP.get(f"{BACKEND_URL}/ready", timeout=(4, 15))
         return response.status_code == 200
     except requests.RequestException:
         return False
@@ -67,11 +89,62 @@ def check_backend_health():
 def fetch_auth_required():
     """Return True/False, or None while the backend is unavailable."""
     try:
-        response = requests.get(f"{BACKEND_URL}/api/config/auth", timeout=(3, 12))
+        response = HTTP.get(f"{BACKEND_URL}/api/config/auth", timeout=(4, 15))
         if response.status_code == 200:
             return bool(response.json().get("auth_required"))
     except (requests.RequestException, ValueError):
         pass
+    return None
+
+
+def post_analysis_request(url, payload):
+    """Submit a read-only analysis with one bounded cold-start retry."""
+    headers = {**get_auth_headers(), "X-Request-ID": str(uuid.uuid4())}
+    for attempt in range(2):
+        try:
+            response = HTTP.post(
+                url,
+                json=payload,
+                headers=headers,
+                timeout=(5, 85),
+            )
+        except (requests.ConnectionError, requests.ConnectTimeout):
+            if attempt == 0:
+                time.sleep(1.5)
+                continue
+            raise
+
+        if response.status_code in (502, 503, 504) and attempt == 0:
+            time.sleep(1.5)
+            continue
+        return response
+
+    raise requests.ConnectionError("Backend did not return a response.")
+
+
+def build_chart(chart_spec, records):
+    """Build a supported Plotly chart from already JSON-safe records."""
+    frame = pd.DataFrame(records)
+    chart_type = chart_spec.get("chart_type")
+    common = {
+        "color": chart_spec.get("color"),
+        "title": chart_spec.get("title"),
+    }
+    if chart_type == "line":
+        return px.line(frame, x=chart_spec["x"], y=chart_spec["y"], **common)
+    if chart_type == "bar":
+        return px.bar(frame, x=chart_spec["x"], y=chart_spec["y"], **common)
+    if chart_type == "scatter":
+        return px.scatter(frame, x=chart_spec["x"], y=chart_spec["y"], **common)
+    if chart_type == "pie":
+        return px.pie(
+            frame,
+            names=chart_spec["x"],
+            values=chart_spec["y"],
+            title=chart_spec.get("title"),
+        )
+    if chart_type == "histogram":
+        return px.histogram(frame, x=chart_spec["x"], y=chart_spec.get("y"), **common)
     return None
 
 
@@ -96,6 +169,8 @@ if "dashboard_items" not in st.session_state:
     st.session_state.dashboard_items = []
 if "view_mode" not in st.session_state:
     st.session_state.view_mode = "Chat"
+if "last_failed_request" not in st.session_state:
+    st.session_state.last_failed_request = None
 if "api_key" not in st.session_state:
     st.session_state.api_key = SERVER_API_KEY
 elif not st.session_state.api_key and SERVER_API_KEY:
@@ -104,14 +179,18 @@ elif not st.session_state.api_key and SERVER_API_KEY:
     st.session_state.api_key = SERVER_API_KEY
 
 
-def clear_active_session(clear_messages=False):
-    st.session_state.session_id = None
+def clear_dataset_state(clear_messages=False):
     st.session_state.dataset_id = None
     st.session_state.dataset_schema = None
     st.session_state.dataset_filename = None
     st.session_state.datasets = []
     if clear_messages:
         st.session_state.messages = []
+
+
+def clear_active_session(clear_messages=False):
+    st.session_state.session_id = None
+    clear_dataset_state(clear_messages=clear_messages)
     persist_session_id(None)
 
 def get_auth_headers():
@@ -122,7 +201,11 @@ def get_auth_headers():
 def refresh_datasets():
     if st.session_state.session_id:
         try:
-            resp = requests.get(f"{BACKEND_URL}/api/datasets/{st.session_state.session_id}", headers=get_auth_headers(), timeout=5)
+            resp = HTTP.get(
+                f"{BACKEND_URL}/api/datasets/{st.session_state.session_id}",
+                headers=get_auth_headers(),
+                timeout=(4, 15),
+            )
             if resp.status_code == 200:
                 st.session_state.datasets = resp.json()["datasets"]
                 
@@ -136,13 +219,54 @@ def refresh_datasets():
                     st.session_state.dataset_filename = active_ds["original_filename"]
                 return "ok"
             if resp.status_code == 404:
-                clear_active_session()
+                clear_dataset_state(clear_messages=True)
                 return "expired"
             if resp.status_code == 401:
                 return "unauthorized"
         except requests.RequestException:
             return "unavailable"
     return "empty"
+
+
+def create_backend_session():
+    try:
+        resp = HTTP.post(
+            f"{BACKEND_URL}/api/sessions/",
+            headers=get_auth_headers(),
+            timeout=(4, 20),
+        )
+    except requests.RequestException:
+        return "unavailable"
+
+    if resp.status_code == 200:
+        st.session_state.session_id = resp.json()["session_id"]
+        persist_session_id(st.session_state.session_id)
+        return "ok"
+    if resp.status_code == 401:
+        return "unauthorized"
+    return "failed"
+
+
+def recover_backend_session():
+    """Renew or recreate the persisted UUID without an auth/login rerun."""
+    if not st.session_state.session_id:
+        return create_backend_session()
+    try:
+        resp = HTTP.put(
+            f"{BACKEND_URL}/api/sessions/{st.session_state.session_id}",
+            headers=get_auth_headers(),
+            timeout=(4, 20),
+        )
+    except requests.RequestException:
+        return "unavailable"
+
+    if resp.status_code == 200:
+        clear_dataset_state(clear_messages=True)
+        persist_session_id(st.session_state.session_id)
+        return "ok"
+    if resp.status_code == 401:
+        return "unauthorized"
+    return "failed"
 
 # Sidebar for Upload
 
@@ -158,28 +282,15 @@ if "auth_required" not in st.session_state:
     st.session_state.auth_required = auth_required
 
 if st.session_state.auth_required and st.session_state.api_key is None:
-    st.title("AI Data Analyst 🔒")
-    st.info("Authentication required. Please enter your API Key to continue.")
-    
-    with st.form("login_form"):
-        api_key = st.text_input("API Key", type="password")
-        submitted = st.form_submit_button("Login")
-        
-        if submitted:
-            try:
-                resp = requests.post(f"{BACKEND_URL}/api/sessions/", headers={"X-API-Key": api_key}, timeout=5)
-                if resp.status_code == 200:
-                    st.session_state.api_key = api_key
-                    st.session_state.session_id = resp.json()["session_id"]
-                    persist_session_id(st.session_state.session_id)
-                    st.rerun()
-                elif resp.status_code == 401:
-                    st.error("Invalid API Key")
-                else:
-                    st.error("Failed to authenticate.")
-            except Exception as e:
-                st.error(f"Network error: {e}")
-                
+    st.title("AI Data Analyst ⚙️")
+    st.error(
+        "The frontend service credential is missing. This is a deployment "
+        "configuration issue—not a user login. The Blueprint must supply the "
+        "backend-generated SERVICE_API_KEY to the frontend as APP_API_KEY."
+    )
+    if st.button("Retry configuration", type="primary"):
+        del st.session_state.auth_required
+        st.rerun()
     st.stop()
 
 with st.sidebar:
@@ -192,36 +303,37 @@ with st.sidebar:
 
         # Initialize session if needed
         if not st.session_state.session_id:
-            try:
-                resp = requests.post(
-                    f"{BACKEND_URL}/api/sessions/",
-                    headers=get_auth_headers(),
-                    timeout=(3, 15),
+            create_status = create_backend_session()
+            if create_status == "unauthorized":
+                st.error(
+                    "The frontend/backend service credentials do not match. "
+                    "Sync the Blueprint so both services use SERVICE_API_KEY."
                 )
-                if resp.status_code == 200:
-                    st.session_state.session_id = resp.json()["session_id"]
-                    persist_session_id(st.session_state.session_id)
-                elif resp.status_code == 401:
-                    st.error(
-                        "Frontend/backend API-key mismatch. Redeploy both services "
-                        "with the same APP_API_KEY secret."
-                    )
-                else:
-                    st.error(f"Failed to create session. Status: {resp.status_code}, Response: {resp.text}")
-            except requests.RequestException as e:
-                st.error(f"Failed to create session: {e}")
+            elif create_status != "ok":
+                st.error("The backend is starting. Retry in a few seconds.")
 
         if st.session_state.session_id:
             # Refresh if we have a session but datasets is empty (page reload)
             if not st.session_state.datasets:
                 refresh_status = refresh_datasets()
                 if refresh_status == "expired":
-                    st.warning("Your previous session expired. A new session will be created.")
-                    st.rerun()
+                    recovery_status = recover_backend_session()
+                    if recovery_status == "ok":
+                        st.warning(
+                            "The backend restarted and your session was recovered. "
+                            "If the dataset is not listed, upload the CSV again."
+                        )
+                    elif recovery_status == "unauthorized":
+                        st.error(
+                            "The frontend/backend service credentials do not match. "
+                            "Sync the Blueprint so both services use SERVICE_API_KEY."
+                        )
+                    else:
+                        st.error("The backend is still recovering. Retry in a few seconds.")
                 elif refresh_status == "unauthorized":
                     st.error(
-                        "Frontend/backend API-key mismatch. Redeploy both services "
-                        "with the same APP_API_KEY secret."
+                        "The frontend/backend service credentials do not match. "
+                        "Sync the Blueprint so both services use SERVICE_API_KEY."
                     )
 
             if len(st.session_state.datasets) < 5:
@@ -233,11 +345,11 @@ with st.sidebar:
                         with st.spinner("Uploading and profiling..."):
                             try:
                                 files = {"file": (uploaded_file.name, uploaded_file.getvalue(), "text/csv")}
-                                resp = requests.post(
+                                resp = HTTP.post(
                                     f"{BACKEND_URL}/api/datasets/{st.session_state.session_id}/upload",
                                     files=files,
                                     headers=get_auth_headers(),
-                                    timeout=30,
+                                    timeout=(5, 60),
                                 )
 
                                 if resp.status_code == 200:
@@ -245,6 +357,20 @@ with st.sidebar:
                                     st.session_state.dataset_id = result["dataset_id"]
                                     refresh_datasets()
                                     st.rerun()
+                                elif resp.status_code == 404:
+                                    recovery_status = recover_backend_session()
+                                    if recovery_status == "ok":
+                                        st.warning(
+                                            "The backend restarted and the session was recovered. "
+                                            "Please select the CSV once more."
+                                        )
+                                    else:
+                                        st.error("The backend is still recovering. Retry shortly.")
+                                elif resp.status_code == 401:
+                                    st.error(
+                                        "The frontend/backend service credentials do not match. "
+                                        "Sync the Blueprint so both services use SERVICE_API_KEY."
+                                    )
                                 else:
                                     st.error(f"Upload failed: {resp.text}")
                             except requests.RequestException as e:
@@ -297,15 +423,10 @@ if st.session_state.view_mode == "Dashboard":
                 # Chart
                 if item.get("chart") and item.get("data"):
                     cs = item["chart"]
-                    cdf = pd.DataFrame(item["data"])
                     try:
-                        if cs["chart_type"] == "line": fig = px.line(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                        elif cs["chart_type"] == "bar": fig = px.bar(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                        elif cs["chart_type"] == "scatter": fig = px.scatter(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                        elif cs["chart_type"] == "pie": fig = px.pie(cdf, names=cs["x"], values=cs["y"], title=cs["title"])
-                        elif cs["chart_type"] == "histogram": fig = px.histogram(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                        else: fig = None
-                        if fig: st.plotly_chart(fig, use_container_width=True)
+                        fig = build_chart(cs, item["data"])
+                        if fig:
+                            st.plotly_chart(fig, use_container_width=True)
                     except Exception as e:
                         st.warning(f"Could not render chart: {e}")
 
@@ -373,15 +494,10 @@ else:
                 # Chart
                 if "chart" in msg and msg["chart"] and "data" in msg and msg["data"]:
                     cs = msg["chart"]
-                    cdf = pd.DataFrame(msg["data"])
                     try:
-                        if cs["chart_type"] == "line": fig = px.line(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                        elif cs["chart_type"] == "bar": fig = px.bar(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                        elif cs["chart_type"] == "scatter": fig = px.scatter(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                        elif cs["chart_type"] == "pie": fig = px.pie(cdf, names=cs["x"], values=cs["y"], title=cs["title"])
-                        elif cs["chart_type"] == "histogram": fig = px.histogram(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                        else: fig = None
-                        if fig: st.plotly_chart(fig, use_container_width=True)
+                        fig = build_chart(cs, msg["data"])
+                        if fig:
+                            st.plotly_chart(fig, use_container_width=True)
                     except Exception as e:
                         st.warning(f"Could not render chart: {e}")
 
@@ -411,7 +527,7 @@ else:
                     st.error(msg["error"])
                 
                 # Pin to Dashboard
-                if "answer" in msg and not "error" in msg:
+                if "answer" in msg and "error" not in msg:
                     if st.button("📌 Pin to Dashboard", key=f"pin_{id(msg)}"):
                         st.session_state.dashboard_items.append({
                             "question": st.session_state.messages[st.session_state.messages.index(msg)-1]["content"] if st.session_state.messages.index(msg) > 0 else "Analysis",
@@ -420,6 +536,13 @@ else:
                             "data": msg.get("data")
                         })
                         st.success("Pinned to Dashboard!")
+
+    if st.session_state.last_failed_request:
+        if st.button("↻ Retry last analysis", type="secondary"):
+            failed_request = st.session_state.last_failed_request
+            st.session_state.initial_prompt = failed_request["prompt"]
+            st.session_state.pending_quick_action = failed_request.get("action")
+            st.session_state.last_failed_request = None
 
     # Chat Input
     prompt = st.chat_input("Ask a question about your data...")
@@ -435,14 +558,14 @@ else:
 
         with st.chat_message("assistant"):
             with st.spinner("🤔 Analyzing your data..."):
+                active_quick_action = st.session_state.pending_quick_action
                 try:
-                    if st.session_state.pending_quick_action:
+                    if active_quick_action:
                         payload = {
-                            "action": st.session_state.pending_quick_action,
+                            "action": active_quick_action,
                             "dataset_id": st.session_state.dataset_id,
                         }
                         url = f"{BACKEND_URL}/api/analysis/{st.session_state.session_id}/quick"
-                        st.session_state.pending_quick_action = None
                     else:
                         history = []
                         for m in st.session_state.messages[:-1]:
@@ -458,7 +581,7 @@ else:
                         }
                         url = f"{BACKEND_URL}/api/analysis/{st.session_state.session_id}/ask"
 
-                    resp = requests.post(url, json=payload, headers=get_auth_headers(), timeout=90)
+                    resp = post_analysis_request(url, payload)
                     resp.raise_for_status()
                     
                     data = resp.json()
@@ -467,15 +590,10 @@ else:
 
                     if data.get("chart") and data.get("preview_rows"):
                         cs = data["chart"]
-                        cdf = pd.DataFrame(data["preview_rows"])
                         try:
-                            if cs["chart_type"] == "line": fig = px.line(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                            elif cs["chart_type"] == "bar": fig = px.bar(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                            elif cs["chart_type"] == "scatter": fig = px.scatter(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                            elif cs["chart_type"] == "pie": fig = px.pie(cdf, names=cs["x"], values=cs["y"], title=cs["title"])
-                            elif cs["chart_type"] == "histogram": fig = px.histogram(cdf, x=cs["x"], y=cs["y"], color=cs.get("color"), title=cs["title"])
-                            else: fig = None
-                            if fig: st.plotly_chart(fig, use_container_width=True)
+                            fig = build_chart(cs, data["preview_rows"])
+                            if fig:
+                                st.plotly_chart(fig, use_container_width=True)
                         except Exception as e:
                             st.warning(f"Could not render chart: {e}")
 
@@ -511,10 +629,13 @@ else:
                         "plan": data.get("plan"),
                         "warnings": data.get("warnings", []),
                     })
+                    st.session_state.last_failed_request = None
                 except requests.exceptions.HTTPError as e:
                     error_msg = "An error occurred."
+                    error_code = None
                     try:
                         err_data = e.response.json()
+                        error_code = err_data.get("error_code")
                         detail = err_data.get("detail")
                         if isinstance(detail, dict) and detail.get("message"):
                             error_msg = detail["message"]
@@ -522,23 +643,55 @@ else:
                             error_msg = detail
                         elif "message" in err_data:
                             error_msg = err_data["message"]
-                    except:
+                    except (ValueError, TypeError, requests.JSONDecodeError):
                         pass
 
                     if e.response.status_code == 401:
                         error_msg = (
-                            "Frontend/backend API-key mismatch. Redeploy both services "
-                            "with the same APP_API_KEY secret."
+                            "The frontend/backend service credentials do not match. "
+                            "Sync the Blueprint so both services use SERVICE_API_KEY."
                         )
-                    elif e.response.status_code == 404 or "dataset" in error_msg.lower() and "not found" in error_msg.lower():
-                        clear_active_session()
-                        error_msg = "Your session expired. Please upload the CSV again."
+                    elif (
+                        e.response.status_code in (404, 410)
+                        or error_code in {
+                            "SESSION_NOT_FOUND",
+                            "DATASET_NOT_FOUND",
+                            "DATASET_CONTENT_MISSING",
+                        }
+                    ):
+                        recovery_status = recover_backend_session()
+                        if recovery_status == "ok":
+                            error_msg = (
+                                "The backend session was recovered. Please upload the CSV "
+                                "again if it is not listed, then retry the analysis."
+                            )
+                        else:
+                            error_msg = "The backend is recovering. Retry in a few seconds."
 
                     st.error(f"Analysis failed: {error_msg}")
                     st.session_state.messages.append({"role": "assistant", "error": f"Analysis failed: {error_msg}"})
+                    if e.response.status_code != 401:
+                        st.session_state.last_failed_request = {
+                            "prompt": prompt,
+                            "action": active_quick_action,
+                        }
                 except requests.RequestException as e:
-                    st.error(f"❌ Network error: {e}")
-                    st.session_state.messages.append({"role": "assistant", "error": f"Network error: {e}"})
+                    if isinstance(e, requests.ReadTimeout):
+                        error_msg = "The analysis timed out safely. Your session is still active."
+                    else:
+                        error_msg = "The backend connection was interrupted. Your session is still active."
+                    st.error(f"❌ {error_msg}")
+                    st.session_state.messages.append({"role": "assistant", "error": error_msg})
+                    st.session_state.last_failed_request = {
+                        "prompt": prompt,
+                        "action": active_quick_action,
+                    }
                 except Exception as e:
                     st.error(f"Analysis failed: {e}")
                     st.session_state.messages.append({"role": "assistant", "error": f"Analysis failed: {e}"})
+                    st.session_state.last_failed_request = {
+                        "prompt": prompt,
+                        "action": active_quick_action,
+                    }
+                finally:
+                    st.session_state.pending_quick_action = None

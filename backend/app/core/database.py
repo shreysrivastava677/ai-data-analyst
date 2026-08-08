@@ -1,11 +1,9 @@
 import os
-from pathlib import Path
 from app.core.config import settings
-import json
 import logging
 from datetime import datetime, timezone, timedelta
 from sqlalchemy import create_engine, text
-from sqlalchemy.orm import sessionmaker, Session
+from sqlalchemy.orm import sessionmaker
 
 db_url = settings.database_url
 if db_url.startswith("postgres://"):

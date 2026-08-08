@@ -1,3 +1,9 @@
+databases:
+  - name: ai-data-analyst-db
+    plan: free
+    databaseName: ai_data_analyst
+    user: ai_data_analyst
+
 services:
   # ----------------------------------------------------
   # Backend FastAPI Service
@@ -8,14 +14,19 @@ services:
     dockerContext: ./backend
     dockerfilePath: ./backend/Dockerfile
     plan: free
-    healthCheckPath: /health # Or wherever your health check is
+    autoDeployTrigger: commit
+    healthCheckPath: /health
     envVars:
       - key: GEMINI_API_KEY
         sync: false # You will provide this manually in the Render Dashboard
       - key: DATABASE_URL
-        value: "sqlite:///./sessions.db" # Local SQLite for Render instance
-      - key: APP_API_KEY
-        value: "render-secure-key-change-me" # Optional API key protection
+        fromDatabase:
+          name: ai-data-analyst-db
+          property: connectionString
+      - key: SERVICE_API_KEY
+        generateValue: true
+      - key: PYTHONUNBUFFERED
+        value: "1"
         
   # ----------------------------------------------------
   # Frontend Streamlit Service
@@ -26,6 +37,7 @@ services:
     dockerContext: ./frontend
     dockerfilePath: ./frontend/Dockerfile
     plan: free
+    autoDeployTrigger: commit
     envVars:
       # Tell the frontend where the backend is hosted. 
       # Render automatically provides an internal URL we can use here, or the public one.
@@ -35,4 +47,7 @@ services:
           type: web
           envVarKey: RENDER_EXTERNAL_HOSTNAME
       - key: APP_API_KEY
-        value: "render-secure-key-change-me"
+        fromService:
+          name: ai-data-analyst-backend
+          type: web
+          envVarKey: SERVICE_API_KEY

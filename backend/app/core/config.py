@@ -1,6 +1,5 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pathlib import Path
-import os
 
 # Resolve project root: two levels up from this file (core/ -> app/ -> backend/)
 _THIS_DIR = Path(__file__).resolve().parent
@@ -16,7 +15,10 @@ def _find_env_file() -> str:
 
 class Settings(BaseSettings):
     # API Keys
-    APP_API_KEY: str = ""  # If set, requires this key for authentication
+    # SERVICE_API_KEY is the production server-to-server credential. APP_API_KEY
+    # remains as a backwards-compatible fallback for local and Cloud Run deploys.
+    SERVICE_API_KEY: str = ""
+    APP_API_KEY: str = ""
     GEMINI_API_KEY: str = ""
     GOOGLE_API_KEY: str = ""
     LLM_MODEL: str = "gemini-2.0-flash"
@@ -40,6 +42,11 @@ class Settings(BaseSettings):
     )
 
 settings = Settings()
+
+
+def configured_api_key() -> str:
+    """Return the effective internal API key without exposing it to clients."""
+    return (settings.SERVICE_API_KEY or settings.APP_API_KEY or "").strip()
 
 # Ensure storage directories exist
 settings.upload_dir.mkdir(parents=True, exist_ok=True)
