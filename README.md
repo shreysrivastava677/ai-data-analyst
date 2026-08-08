@@ -91,7 +91,9 @@ cd frontend
 pip install -r requirements.txt
 export BACKEND_URL=http://localhost:8000
 streamlit run app.py
-```\n\n## © Copyright and Ownership
+```
+
+## © Copyright and Ownership
 
 Copyright © 2026 **Shrey Srivastava, B.Tech AIML**. All rights reserved.
 
