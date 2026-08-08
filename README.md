@@ -2,6 +2,14 @@
 
 An intelligent, autonomous Data Analyst application powered by FastAPI, Streamlit, and Google Gemini. Upload your CSV files and ask natural-language questions to generate SQL queries, Pandas insights, and interactive Plotly charts securely and instantaneously.
 
+## 🌐 Live Demo
+
+### [Open AI Data Analyst →](https://ai-data-analyst-frontend-lwc2.onrender.com)
+
+No installation or account is required. Wait for **✅ Backend Connected**, upload your own CSV using **Browse files**, then choose a Quick Start analysis or ask a natural-language question in the chat box.
+
+> Render may take a few seconds to wake the services after a period of inactivity. Avoid uploading confidential data unless you have reviewed the deployment's privacy and retention policy.
+
 ## 🚀 Features
 - **Conversational Analytics**: Ask complex analytical questions in plain English.
 - **Deterministic Charting**: Automatically selects and renders the most appropriate interactive chart (Bar, Line, Pie, Scatter, Histogram).
