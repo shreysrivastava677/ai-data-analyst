@@ -13,7 +13,8 @@ An intelligent, autonomous Data Analyst application powered by FastAPI, Streamli
 - **Frontend**: Streamlit (Python 3.11)
 - **Backend API**: FastAPI (Python 3.11)
 - **Data Engine**: DuckDB (In-memory analytical execution)
-- **State Management**: SQLite (Session and schema tracking)
+- **State Management**: PostgreSQL in production; SQLite is supported locally
+- **Upload Persistence**: Database-backed CSV storage by default, or Google Cloud Storage when configured
 - **LLM Provider**: Google Gemini (`gemini-1.5-flash` or `pro`)
 
 ## 🛠️ Quick Start (Docker)
@@ -35,6 +36,18 @@ APP_API_KEY=use-a-long-random-value-here
 Docker Compose will automatically read this `.env` file when starting the services.
 The same `APP_API_KEY` is injected into the frontend and backend as a
 server-to-server credential, so users are not prompted again after a reconnect.
+
+## ☁️ Render Blueprint
+
+`render.yaml` provisions the backend, frontend, and a free PostgreSQL database.
+It also generates one private `SERVICE_API_KEY` in the backend and references
+that value from the frontend, preventing credential drift and user-facing API
+key prompts. Only `GEMINI_API_KEY` must be supplied manually.
+
+After the first Blueprint sync, both services deploy on every commit to `main`.
+Render probes `/health` for liveness, while the frontend checks `/ready` before
+allowing uploads or analysis. Sessions and uploaded CSV bytes remain available
+across service restarts through PostgreSQL.
 
 ### 3. Launch the Stack
 From the root directory of this repository, run:

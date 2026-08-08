@@ -11,7 +11,7 @@ def test_compile_aggregate_plan():
         sort=[SortSpec(field="total_revenue", direction="desc")]
     )
     
-    sql, params = _compile_plan(plan, "test.csv", {"revenue", "region"})
+    sql, params = _compile_plan(plan, {"ds1": "test.csv"}, {"revenue", "region"})
     
     assert "SELECT" in sql
     assert '"region"' in sql
@@ -27,7 +27,7 @@ def test_compile_filter_plan():
         filters=[FilterSpec(column="region", operator="eq", value="North")]
     )
     
-    sql, params = _compile_plan(plan, "test.csv", {"units", "region"})
+    sql, params = _compile_plan(plan, {"ds1": "test.csv"}, {"units", "region"})
     
     assert 'WHERE "region" =' in sql
     assert params == ["North"]
@@ -41,7 +41,7 @@ def test_compile_trend_plan():
         time_grain="month"
     )
     
-    sql, params = _compile_plan(plan, "test.csv", {"revenue", "date"})
+    sql, params = _compile_plan(plan, {"ds1": "test.csv"}, {"revenue", "date"})
     
     assert "DATE_TRUNC" in sql
     assert "time_period" in sql
@@ -56,7 +56,7 @@ def test_invalid_column_rejection():
     
     from fastapi import HTTPException
     with pytest.raises(HTTPException) as excinfo:
-        _compile_plan(plan, "test.csv", {"revenue"})
+        _compile_plan(plan, {"ds1": "test.csv"}, {"revenue"})
         
     assert excinfo.value.status_code == 400
     assert "Unknown column 'hacker_col'" in str(excinfo.value.detail)

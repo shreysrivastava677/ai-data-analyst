@@ -6,9 +6,10 @@ import json
 import re
 import pandas as pd
 from app.core.database import get_db
-from app.contracts.analysis import AnalysisPlan, FilterSpec, ChartSpec
+from app.contracts.analysis import AnalysisPlan
 from app.llm.planner import generate_plan
 from pydantic import BaseModel
+from pydantic import Field
 from typing import Literal
 from app.tools.anomalies import detect_anomalies
 from app.tools.insights import generate_insights
@@ -17,6 +18,10 @@ from app.query.policy import validate_sql
 from app.query.executor import execute_safe_query
 import tempfile
 import os
+import math
+from datetime import date, datetime
+from decimal import Decimal
+from uuid import UUID
 from contextlib import contextmanager
 from google.cloud import storage
 
@@ -24,9 +29,9 @@ router = APIRouter()
 
 
 class AskRequest(BaseModel):
-    question: str
-    dataset_ids: list[str]
-    history: list[dict] = []
+    question: str = Field(min_length=1, max_length=4000)
+    dataset_ids: list[str] = Field(min_length=1, max_length=5)
+    history: list[dict] = Field(default_factory=list, max_length=20)
 
 class QuickActionRequest(BaseModel):
     action: Literal["summary", "trend", "anomaly", "quality"]
@@ -38,13 +43,20 @@ class QuickActionRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 @contextmanager
-def localize_datasets(dataset_map: dict[str, str]):
-    """Downloads GCS files to local temp files, yielding a new dataset map, and deletes them after."""
+def localize_datasets(dataset_map: dict[str, dict | str]):
+    """Materialize GCS, database-backed, or legacy local dataset sources."""
     local_map = {}
     temp_files = []
     try:
         storage_client = None
-        for did, path in dataset_map.items():
+        for did, source in dataset_map.items():
+            if isinstance(source, str):
+                path = source
+                content = None
+            else:
+                path = source["storage_object_path"]
+                content = source.get("file_content")
+
             if path.startswith("gs://"):
                 if not storage_client:
                     storage_client = storage.Client()
@@ -58,13 +70,91 @@ def localize_datasets(dataset_map: dict[str, str]):
                 blob.download_to_filename(temp_path)
                 local_map[did] = temp_path
                 temp_files.append(temp_path)
+            elif path.startswith("db://"):
+                if content is None:
+                    raise APIError(
+                        status_code=410,
+                        error_code="DATASET_CONTENT_MISSING",
+                        message="The dataset content is unavailable. Please upload the CSV again.",
+                    )
+                fd, temp_path = tempfile.mkstemp(suffix=".csv")
+                with os.fdopen(fd, "wb") as temp_file:
+                    temp_file.write(bytes(content))
+                local_map[did] = temp_path
+                temp_files.append(temp_path)
             else:
+                if not os.path.exists(path):
+                    raise APIError(
+                        status_code=410,
+                        error_code="DATASET_CONTENT_MISSING",
+                        message="The dataset file was lost during a service restart. Please upload the CSV again.",
+                    )
                 local_map[did] = path
         yield local_map
     finally:
         for temp_path in temp_files:
             if os.path.exists(temp_path):
                 os.remove(temp_path)
+
+
+def _json_safe_value(value):
+    """Convert Pandas/NumPy values into strict JSON-compatible primitives."""
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return {str(key): _json_safe_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe_value(item) for item in value]
+    if isinstance(value, (datetime, date, pd.Timestamp)):
+        return value.isoformat()
+    if isinstance(value, (Decimal, UUID)):
+        return str(value)
+    if hasattr(value, "item"):
+        try:
+            value = value.item()
+        except (TypeError, ValueError):
+            pass
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+def _json_safe_records(data) -> list[dict]:
+    if isinstance(data, pd.DataFrame):
+        records = data.to_dict(orient="records")
+    else:
+        records = data or []
+    return [
+        {str(key): _json_safe_value(value) for key, value in record.items()}
+        for record in records
+    ]
+
+
+def _require_session(db: Session, session_id: str) -> None:
+    exists = db.execute(
+        text("SELECT session_id FROM sessions WHERE session_id = :sid"),
+        {"sid": session_id},
+    ).scalar_one_or_none()
+    if not exists:
+        raise APIError(
+            status_code=404,
+            error_code="SESSION_NOT_FOUND",
+            message="Session not found or expired.",
+        )
+
+
+def _dataset_source(row) -> dict:
+    return {
+        "storage_object_path": row["storage_object_path"],
+        "file_content": row.get("file_content"),
+    }
 
 def _summarize_dataset(df: pd.DataFrame) -> dict:
     numeric_columns = df.select_dtypes(include="number").columns
@@ -93,14 +183,14 @@ def _summarize_dataset(df: pd.DataFrame) -> dict:
             "rows": len(df),
             "columns": len(df.columns),
             "missing_values": missing,
-            "numeric_summary": numeric_summary,
-            "top_categories": top_categories,
+            "numeric_summary": _json_safe_value(numeric_summary),
+            "top_categories": _json_safe_value(top_categories),
         },
         "calculation_summary": "Calculated directly from the uploaded dataset using descriptive statistics.",
         "pandas": "df.describe(include='all')",
         "sql": "-- Summary generated directly from Pandas dataframe",
         "chart": None,
-        "preview_rows": df.head(5).to_dict(orient="records"),
+        "preview_rows": _json_safe_records(df.head(5)),
         "row_count": len(df),
         "warnings": []
     }
@@ -162,12 +252,18 @@ def _generate_pandas_code(plan: AnalysisPlan) -> str:
             if isinstance(val, str) and f.operator != "in":
                 val = f"'{val}'"
             
-            if f.operator == "eq": filter_strs.append(f"(df['{f.column}'] == {val})")
-            elif f.operator == "ne": filter_strs.append(f"(df['{f.column}'] != {val})")
-            elif f.operator == "gt": filter_strs.append(f"(df['{f.column}'] > {val})")
-            elif f.operator == "gte": filter_strs.append(f"(df['{f.column}'] >= {val})")
-            elif f.operator == "lt": filter_strs.append(f"(df['{f.column}'] < {val})")
-            elif f.operator == "lte": filter_strs.append(f"(df['{f.column}'] <= {val})")
+            if f.operator == "eq":
+                filter_strs.append(f"(df['{f.column}'] == {val})")
+            elif f.operator == "ne":
+                filter_strs.append(f"(df['{f.column}'] != {val})")
+            elif f.operator == "gt":
+                filter_strs.append(f"(df['{f.column}'] > {val})")
+            elif f.operator == "gte":
+                filter_strs.append(f"(df['{f.column}'] >= {val})")
+            elif f.operator == "lt":
+                filter_strs.append(f"(df['{f.column}'] < {val})")
+            elif f.operator == "lte":
+                filter_strs.append(f"(df['{f.column}'] <= {val})")
             elif f.operator == "in":
                 vals = [v.strip() for v in str(f.value).split(",")]
                 filter_strs.append(f"(df['{f.column}'].isin({vals}))")
@@ -272,9 +368,10 @@ def _select_chart(plan: AnalysisPlan, row_count: int) -> dict | None:
 @router.post("/{session_id}/analyze")
 def run_analysis(session_id: str, plan: AnalysisPlan, db: Session = Depends(get_db)):
     """Execute a pre-built AnalysisPlan (no LLM call)."""
+    _require_session(db, session_id)
     # 1. Fetch datasets from session
     placeholders = ",".join(f":d{i}" for i in range(len(plan.dataset_ids)))
-    query = f"SELECT dataset_id, storage_object_path, schema_json FROM datasets WHERE session_id = :sid AND dataset_id IN ({placeholders})"
+    query = f"SELECT dataset_id, storage_object_path, schema_json, file_content FROM datasets WHERE session_id = :sid AND dataset_id IN ({placeholders})"
 
     params = {"sid": session_id}
     for i, did in enumerate(plan.dataset_ids):
@@ -285,7 +382,7 @@ def run_analysis(session_id: str, plan: AnalysisPlan, db: Session = Depends(get_
     if len(datasets) != len(plan.dataset_ids):
         raise APIError(status_code=400, error_code="BAD_REQUEST", message="One or more datasets not found in this session.")
 
-    dataset_map = {row["dataset_id"]: row["storage_object_path"] for row in datasets}
+    dataset_map = {row["dataset_id"]: _dataset_source(row) for row in datasets}
 
     # Collect allowed columns from schema
     allowed_cols: set[str] = set()
@@ -301,7 +398,7 @@ def run_analysis(session_id: str, plan: AnalysisPlan, db: Session = Depends(get_
         try:
             validated_sql = validate_sql(sql, allowed_paths={primary_dataset}, max_limit=5000)
             result_df = execute_safe_query(validated_sql, sql_params)
-            records = result_df.to_dict(orient="records")
+            records = _json_safe_records(result_df)
             
             warnings = []
             if len(records) >= plan.limit:
@@ -337,15 +434,16 @@ def run_analysis(session_id: str, plan: AnalysisPlan, db: Session = Depends(get_
                 "row_count": len(records),
                 "warnings": warnings,
             }
-        except ValueError as ve:
+        except ValueError:
             raise APIError(status_code=400, error_code="BAD_REQUEST", message="Your request could not be processed due to a validation error.")
 
 
 @router.post("/{session_id}/ask")
 def ask_question(session_id: str, req: AskRequest, db: Session = Depends(get_db)):
     """Accept a natural-language question, plan via LLM, compile & execute."""
+    _require_session(db, session_id)
     placeholders = ",".join(f":d{i}" for i in range(len(req.dataset_ids)))
-    query = f"SELECT dataset_id, storage_object_path, schema_json FROM datasets WHERE session_id = :sid AND dataset_id IN ({placeholders})"
+    query = f"SELECT dataset_id, storage_object_path, schema_json, file_content FROM datasets WHERE session_id = :sid AND dataset_id IN ({placeholders})"
 
     params = {"sid": session_id}
     for i, did in enumerate(req.dataset_ids):
@@ -361,7 +459,7 @@ def ask_question(session_id: str, req: AskRequest, db: Session = Depends(get_db)
     allowed_cols: set[str] = set()
 
     for row in datasets:
-        dataset_map[row["dataset_id"]] = row["storage_object_path"]
+        dataset_map[row["dataset_id"]] = _dataset_source(row)
         schema = json.loads(row["schema_json"])
         dataset_schemas.append({
             "dataset_id": row["dataset_id"],
@@ -404,7 +502,7 @@ def ask_question(session_id: str, req: AskRequest, db: Session = Depends(get_db)
                         "pandas": "# Used IQR statistical method",
                         "chart": None,
                         "answer": answer_text,
-                        "preview_rows": findings,
+                        "preview_rows": _json_safe_records(findings),
                         "row_count": len(findings),
                     }
                         
@@ -424,7 +522,7 @@ def ask_question(session_id: str, req: AskRequest, db: Session = Depends(get_db)
                         "pandas": "# Used deterministic calculation",
                         "chart": None,
                         "answer": answer_text,
-                        "preview_rows": findings,
+                        "preview_rows": _json_safe_records(findings),
                         "row_count": len(findings),
                     }
     
@@ -434,7 +532,7 @@ def ask_question(session_id: str, req: AskRequest, db: Session = Depends(get_db)
                     allowed_paths = {local_map[did] for did in plan.dataset_ids if did in local_map}
                     validated_sql = validate_sql(sql, allowed_paths=allowed_paths, max_limit=5000)
                     result_df = execute_safe_query(validated_sql, sql_params)
-                    records = result_df.to_dict(orient="records")
+                    records = _json_safe_records(result_df)
             
                     answer_text = _generate_answer_text(plan, records, req.question)
                     
@@ -498,16 +596,15 @@ def ask_question(session_id: str, req: AskRequest, db: Session = Depends(get_db)
 @router.post("/{session_id}/quick")
 def quick_analysis(session_id: str, req: QuickActionRequest, db: Session = Depends(get_db)):
     """Handle deterministic quick actions like summary, trend, and anomaly."""
-    
-    query = "SELECT storage_object_path FROM datasets WHERE session_id = :sid AND dataset_id = :did"
+    _require_session(db, session_id)
+
+    query = "SELECT storage_object_path, file_content FROM datasets WHERE session_id = :sid AND dataset_id = :did"
     row = db.execute(text(query), {"sid": session_id, "did": req.dataset_id}).mappings().fetchone()
     
     if not row:
-        raise APIError(status_code=400, error_code="BAD_REQUEST", message="Dataset not found.")
-        
-    file_path = row["storage_object_path"]
-    
-    with localize_datasets({req.dataset_id: file_path}) as local_map:
+        raise APIError(status_code=404, error_code="DATASET_NOT_FOUND", message="Dataset not found.")
+
+    with localize_datasets({req.dataset_id: _dataset_source(row)}) as local_map:
         local_path = local_map[req.dataset_id]
         try:
             df = pd.read_csv(local_path)
@@ -526,46 +623,63 @@ def quick_analysis(session_id: str, req: QuickActionRequest, db: Session = Depen
         return {
             "answer": answer_text,
             "chart": None,
-            "preview_rows": findings,
+            "preview_rows": _json_safe_records(findings),
             "row_count": len(findings),
             "sql": "-- Generated via Python Quality Tool",
             "pandas": "# Used df.isna() and df.nunique()"
         }
 
-    # For trend and anomaly, we might need a basic AnalysisPlan or we can just call the tools directly.
-    # Since quick actions shouldn't fail, we'll try to find a time column and numeric column.
-    
-    time_cols = []
-    numeric_cols = []
-    
-    for col in df.columns:
-        if pd.api.types.is_datetime64_any_dtype(df[col]) or ("date" in col.lower() or "time" in col.lower()):
-            time_cols.append(col)
-        elif pd.api.types.is_numeric_dtype(df[col]):
-            numeric_cols.append(col)
-            
-    if not time_cols or not numeric_cols:
-        if req.action == "trend":
-            return {"answer": "Trend analysis requires both a time/date column and a numeric column in your dataset.", "preview_rows": [], "chart": None}
-        if req.action == "anomaly":
-            return {"answer": "Anomaly detection requires both a time/date column and a numeric column.", "preview_rows": [], "chart": None}
+    # Resolve usable columns from values, not names alone. A column called
+    # "date" can contain malformed values; attempting to resample it directly
+    # previously produced a 500 and left the Streamlit client reconnecting.
+    numeric_cols = [
+        col for col in df.select_dtypes(include="number").columns
+        if not pd.api.types.is_bool_dtype(df[col]) and df[col].notna().any()
+    ]
+    if not numeric_cols:
+        return {
+            "answer": f"{req.action.title()} analysis requires at least one numeric column.",
+            "preview_rows": [],
+            "chart": None,
+            "warnings": [],
+        }
 
-    time_col = time_cols[0]
+    time_col = None
+    parsed_time = None
+    named_candidates = [
+        col for col in df.columns
+        if pd.api.types.is_datetime64_any_dtype(df[col])
+        or "date" in str(col).lower()
+        or "time" in str(col).lower()
+    ]
+    remaining_candidates = [col for col in df.columns if col not in named_candidates]
+    for col in named_candidates + remaining_candidates:
+        if col in numeric_cols and col not in named_candidates:
+            continue
+        converted = pd.to_datetime(df[col], errors="coerce", utc=True)
+        valid_count = int(converted.notna().sum())
+        if valid_count >= 2 and valid_count / max(len(df), 1) >= 0.60:
+            time_col = col
+            parsed_time = converted
+            break
+
     num_col = numeric_cols[0]
 
-    # Convert to required datetime if possible
-    try:
-        df[time_col] = pd.to_datetime(df[time_col])
-    except:
-        pass
-
     if req.action == "trend":
-        # Group by month or day
-        df = df.set_index(time_col)
-        monthly = df[num_col].resample('M').sum().reset_index()
+        if time_col is None or parsed_time is None:
+            return {
+                "answer": "Trend analysis requires a date/time column with at least two valid values.",
+                "preview_rows": [],
+                "chart": None,
+                "warnings": [],
+            }
+
+        trend_df = pd.DataFrame({time_col: parsed_time, num_col: df[num_col]})
+        trend_df = trend_df.dropna(subset=[time_col, num_col]).set_index(time_col)
+        monthly = trend_df[num_col].resample("ME").sum().reset_index()
         monthly[time_col] = monthly[time_col].dt.strftime('%Y-%m')
-        
-        records = monthly.to_dict(orient="records")
+
+        records = _json_safe_records(monthly)
         chart = {
             "chart_type": "line",
             "x": time_col,
@@ -578,28 +692,41 @@ def quick_analysis(session_id: str, req: QuickActionRequest, db: Session = Depen
             "preview_rows": records,
             "row_count": len(records),
             "sql": "-- Generated deterministically by Quick Action",
-            "pandas": f"df.groupby(pd.to_datetime(df['{time_col}']).dt.to_period('M'))['{num_col}'].sum()"
+            "pandas": f"df.groupby(pd.to_datetime(df['{time_col}'], errors='coerce').dt.to_period('M'))['{num_col}'].sum()",
+            "warnings": [],
         }
 
     if req.action == "anomaly":
         # Basic anomaly logic
-        df = df.dropna(subset=[num_col])
-        Q1 = df[num_col].quantile(0.25)
-        Q3 = df[num_col].quantile(0.75)
+        anomaly_df = df.dropna(subset=[num_col]).copy()
+        Q1 = anomaly_df[num_col].quantile(0.25)
+        Q3 = anomaly_df[num_col].quantile(0.75)
         IQR = Q3 - Q1
         lower = Q1 - 1.5 * IQR
         upper = Q3 + 1.5 * IQR
-        
-        anomalies = df[(df[num_col] < lower) | (df[num_col] > upper)]
-        anomalies[time_col] = anomalies[time_col].astype(str)
-        
+
+        anomalies = anomaly_df[
+            (anomaly_df[num_col] < lower) | (anomaly_df[num_col] > upper)
+        ].copy()
+        if time_col is not None and parsed_time is not None:
+            anomalies[time_col] = parsed_time.loc[anomalies.index]
+            x_col = time_col
+        else:
+            x_col = "row_number"
+            anomalies[x_col] = anomalies.index.astype(int)
+
         if anomalies.empty:
-            return {"answer": f"No significant statistical anomalies detected in **{num_col}**.", "preview_rows": [], "chart": None}
-            
-        records = anomalies.head(50).to_dict(orient="records")
+            return {
+                "answer": f"No significant statistical anomalies detected in **{num_col}**.",
+                "preview_rows": [],
+                "chart": None,
+                "warnings": [],
+            }
+
+        records = _json_safe_records(anomalies.head(50))
         chart = {
             "chart_type": "scatter",
-            "x": time_col,
+            "x": x_col,
             "y": num_col,
             "title": f"Anomalies in {num_col}"
         }
@@ -609,5 +736,6 @@ def quick_analysis(session_id: str, req: QuickActionRequest, db: Session = Depen
             "preview_rows": records,
             "row_count": len(anomalies),
             "sql": "-- Generated deterministically using IQR method",
-            "pandas": f"IQR outlier detection on '{num_col}'"
+            "pandas": f"IQR outlier detection on '{num_col}'",
+            "warnings": [],
         }

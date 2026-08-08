@@ -1,84 +1,162 @@
+"""Backend API and restart-resilience regression tests."""
+
+import uuid
+
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import text
+
+from app.core.config import settings
+from app.core.database import engine
 from app.main import app
-import json
-import os
+
 
 client = TestClient(app)
 
-@pytest.fixture(autouse=True)
-def setup_test_env(tmp_path, monkeypatch):
-    from app.core.config import settings
-    import app.core.database as database
-    
-    # Override settings
-    sessions_dir = tmp_path / "sessions"
-    os.makedirs(sessions_dir, exist_ok=True)
-    monkeypatch.setattr(settings, "SESSIONS_DIR", str(sessions_dir))
-    
-    # Override database path
-    test_db = tmp_path / "test_metadata.db"
-    monkeypatch.setattr(database, "db_path", test_db)
-    
-    # Initialize schema in test DB
-    database.init_db()
 
-def test_health():
-    response = client.get("/health")
+def create_session() -> str:
+    response = client.post("/api/sessions/")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok", "version": "1.0.0"}
+    return response.json()["session_id"]
 
-def test_vertical_slice():
-    """Full vertical slice: create session → upload CSV → run analysis."""
-    # 1. Create Session
-    resp = client.post("/api/sessions/")
-    assert resp.status_code == 200
-    session_id = resp.json()["session_id"]
 
-    # 2. Upload CSV (in-memory, no temp file needed)
-    csv_content = "region,revenue\nNorth,1000\nSouth,1500\nEast,1200\nWest,1800"
-    upload_resp = client.post(
+def upload_csv(session_id: str, content: str, name: str = "sales.csv") -> str:
+    response = client.post(
         f"/api/datasets/{session_id}/upload",
-        files={"file": ("test_sales.csv", csv_content.encode(), "text/csv")},
+        files={"file": (name, content.encode(), "text/csv")},
     )
-    assert upload_resp.status_code == 200
-    dataset_id = upload_resp.json()["dataset_id"]
-    
-    # 3. Analyze
-    plan = {
-        "intent": "aggregate",
-        "dataset_ids": [dataset_id],
-        "metrics": [{"column": "revenue", "aggregation": "sum"}],
-        "dimensions": ["region"]
-    }
-    analyze_resp = client.post(f"/api/analysis/{session_id}/analyze", json=plan)
-    assert analyze_resp.status_code == 200
-    data = analyze_resp.json()
-    assert "sql" in data
-    assert "preview_rows" in data
-    assert len(data["preview_rows"]) == 4
+    assert response.status_code == 200, response.text
+    return response.json()["dataset_id"]
+
+
+def test_health_and_readiness():
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.json() == {"status": "ok", "version": "1.1.0"}
+
+    ready = client.get("/ready")
+    assert ready.status_code == 200
+    assert ready.json() == {"status": "ok", "database": "ok", "storage": "ok"}
+
+
+def test_vertical_slice_and_database_backed_upload():
+    session_id = create_session()
+    dataset_id = upload_csv(
+        session_id,
+        "date,region,revenue\n2026-01-01,North,1000\n2026-02-01,South,1500",
+    )
+
+    with engine.connect() as connection:
+        row = connection.execute(
+            text(
+                "SELECT storage_object_path, file_content FROM datasets "
+                "WHERE dataset_id = :dataset_id"
+            ),
+            {"dataset_id": dataset_id},
+        ).mappings().one()
+    assert row["storage_object_path"] == f"db://{dataset_id}"
+    assert bytes(row["file_content"]).startswith(b"date,region,revenue")
+
+    summary = client.post(
+        f"/api/analysis/{session_id}/quick",
+        json={"action": "summary", "dataset_id": dataset_id},
+    )
+    assert summary.status_code == 200, summary.text
+
+    trend = client.post(
+        f"/api/analysis/{session_id}/quick",
+        json={"action": "trend", "dataset_id": dataset_id},
+    )
+    assert trend.status_code == 200, trend.text
+    assert trend.json()["chart"]["chart_type"] == "line"
+    assert trend.json()["row_count"] == 2
+
+
+def test_persisted_session_can_be_recovered_idempotently():
+    session_id = str(uuid.uuid4())
+    first = client.put(f"/api/sessions/{session_id}")
+    second = client.put(f"/api/sessions/{session_id}")
+
+    assert first.status_code == 200
+    assert first.json()["recovered"] is False
+    assert second.status_code == 200
+    assert second.json()["recovered"] is True
+
+    with engine.connect() as connection:
+        count = connection.execute(
+            text("SELECT COUNT(*) FROM sessions WHERE session_id = :session_id"),
+            {"session_id": session_id},
+        ).scalar_one()
+    assert count == 1
+
+
+def test_invalid_date_trend_returns_guidance_not_500():
+    session_id = create_session()
+    dataset_id = upload_csv(
+        session_id,
+        "date,revenue\nnot-a-date,10\nstill-not-a-date,20",
+    )
+
+    response = client.post(
+        f"/api/analysis/{session_id}/quick",
+        json={"action": "trend", "dataset_id": dataset_id},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["chart"] is None
+    assert "requires a date/time column" in response.json()["answer"]
+
+
+def test_summary_is_strict_json_with_missing_and_infinite_values():
+    session_id = create_session()
+    dataset_id = upload_csv(session_id, "value\n1\nNaN\ninf\n")
+
+    response = client.post(
+        f"/api/analysis/{session_id}/quick",
+        json={"action": "summary", "dataset_id": dataset_id},
+    )
+    assert response.status_code == 200, response.text
+    assert "Infinity" not in response.text
+    assert ":NaN" not in response.text
+
+
+def test_missing_session_has_recoverable_error_code():
+    response = client.post(
+        f"/api/analysis/{uuid.uuid4()}/quick",
+        json={"action": "summary", "dataset_id": str(uuid.uuid4())},
+    )
+    assert response.status_code == 404
+    assert response.json()["error_code"] == "SESSION_NOT_FOUND"
+    assert response.json()["retryable"] is False
+
+
+def test_service_api_key_takes_precedence(monkeypatch):
+    monkeypatch.setattr(settings, "SERVICE_API_KEY", "generated-service-key")
+    monkeypatch.setattr(settings, "APP_API_KEY", "legacy-key")
+
+    assert client.post("/api/sessions/").status_code == 401
+    assert client.post(
+        "/api/sessions/",
+        headers={"X-API-Key": "legacy-key"},
+    ).status_code == 401
+    assert client.post(
+        "/api/sessions/",
+        headers={"X-API-Key": "generated-service-key"},
+    ).status_code == 200
+
 
 def test_file_count_limit():
-    """Backend should reject uploads when MAX_FILES_PER_SESSION is exceeded."""
-    from app.core.config import settings
-    
-    resp = client.post("/api/sessions/")
-    session_id = resp.json()["session_id"]
-    
-    csv_content = "a,b\n1,2"
-    
-    # Upload up to the limit
-    for i in range(settings.MAX_FILES_PER_SESSION):
-        upload_resp = client.post(
-            f"/api/datasets/{session_id}/upload",
-            files={"file": (f"file_{i}.csv", csv_content.encode(), "text/csv")},
-        )
-        assert upload_resp.status_code == 200
-    
-    # The next upload should be rejected
-    upload_resp = client.post(
+    session_id = create_session()
+    for index in range(settings.MAX_FILES_PER_SESSION):
+        upload_csv(session_id, "a,b\n1,2", f"file_{index}.csv")
+
+    response = client.post(
         f"/api/datasets/{session_id}/upload",
-        files={"file": ("overflow.csv", csv_content.encode(), "text/csv")},
+        files={"file": ("overflow.csv", b"a,b\n1,2", "text/csv")},
     )
-    assert upload_resp.status_code == 400
-    assert "Maximum" in upload_resp.json()["detail"]
+    assert response.status_code == 400
+    assert "Maximum" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("bad_session_id", ["not-a-uuid", "123"])
+def test_session_recovery_rejects_invalid_uuid(bad_session_id):
+    assert client.put(f"/api/sessions/{bad_session_id}").status_code == 422

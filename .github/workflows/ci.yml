@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            frontend/requirements.txt
+      - name: Install dependencies
+        run: pip install -r backend/requirements.txt -r frontend/requirements.txt
+      - name: Lint
+        run: ruff check backend frontend
+      - name: Backend tests
+        run: pytest -q backend/tests
+      - name: Frontend resilience tests
+        env:
+          PYTHONFAULTHANDLER: "1"
+        run: pytest -q frontend/tests

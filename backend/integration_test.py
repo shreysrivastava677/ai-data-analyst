@@ -1,6 +1,4 @@
 import os
-import json
-import sqlite3
 import pandas as pd
 from fastapi.testclient import TestClient
 
@@ -16,8 +14,8 @@ df.to_csv("test_sales.csv", index=False)
 os.environ["APP_API_KEY"] = "test_secret"
 os.environ["GEMINI_API_KEY"] = os.environ.get("GEMINI_API_KEY", "")
 
-from app.main import app
-from app.core.config import settings
+from app.main import app  # noqa: E402
+from app.core.config import settings  # noqa: E402
 settings.APP_API_KEY = "test_secret"
 
 client = TestClient(app)
@@ -47,7 +45,7 @@ if session_id:
     try:
         dataset_id = resp.json().get("dataset_id")
         print("   Dataset ID:", dataset_id)
-    except:
+    except (TypeError, ValueError):
         dataset_id = None
         print("   Upload Failed:", resp.text)
 

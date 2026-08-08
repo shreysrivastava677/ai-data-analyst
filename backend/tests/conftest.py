@@ -1,31 +1,41 @@
-"""Shared test fixtures — initializes an isolated test database."""
+"""Shared fixtures for the current SQLAlchemy/Alembic backend."""
+
+import os
+import tempfile
+from pathlib import Path
 
 import pytest
-from pathlib import Path
-from app.core import database, config
+
+
+TEST_ROOT = Path(tempfile.mkdtemp(prefix="ai-data-analyst-tests-"))
+os.environ["DATABASE_URL"] = f"sqlite:///{TEST_ROOT / 'metadata.db'}"
+os.environ["UPLOAD_DIR"] = str(TEST_ROOT / "uploads")
+os.environ["ARTIFACT_DIR"] = str(TEST_ROOT / "artifacts")
+os.environ["DATASET_BUCKET"] = ""
+os.environ["APP_API_KEY"] = ""
+os.environ["SERVICE_API_KEY"] = ""
 
 
 @pytest.fixture(autouse=True, scope="session")
-def test_environment(tmp_path_factory):
-    """Set up isolated test database and session directories.
+def migrated_database():
+    from alembic import command
+    from alembic.config import Config
+    from app.core.database import engine
 
-    The FastAPI `on_event("startup")` handler that calls `init_db()` does NOT
-    fire when using a bare `TestClient(app)` (only fires inside a
-    `with TestClient(app)` context manager).  Rather than restructuring every
-    test, we explicitly initialise the DB here in a session-scoped fixture.
+    backend_dir = Path(__file__).resolve().parents[1]
+    alembic_config = Config(str(backend_dir / "alembic.ini"))
+    alembic_config.set_main_option("script_location", str(backend_dir / "alembic"))
+    command.upgrade(alembic_config, "head")
+    yield
+    engine.dispose()
 
-    We also redirect DATA_DIR / SESSIONS_DIR to temp directories so tests
-    never touch the dev database.
-    """
-    test_data_dir = tmp_path_factory.mktemp("data")
-    test_sessions_dir = tmp_path_factory.mktemp("sessions")
 
-    # Redirect storage to temp dirs
-    config.settings.DATA_DIR = str(test_data_dir)
-    config.settings.SESSIONS_DIR = str(test_sessions_dir)
+@pytest.fixture(autouse=True)
+def clean_database(migrated_database):
+    from sqlalchemy import text
+    from app.core.database import engine
 
-    # Point the database module at the temp path and create tables
-    database.db_path = test_data_dir / "metadata.db"
-    database.init_db()
-
+    with engine.begin() as connection:
+        connection.execute(text("DELETE FROM datasets"))
+        connection.execute(text("DELETE FROM sessions"))
     yield

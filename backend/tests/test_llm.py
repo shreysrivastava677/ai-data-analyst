@@ -1,9 +1,6 @@
 """Tests for the LLM planner and SQL compiler with mocked Gemini responses."""
 
-import json
-import os
-import sqlite3
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient

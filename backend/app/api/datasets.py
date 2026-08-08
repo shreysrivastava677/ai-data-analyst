@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, UploadFile, File, HTTPException
 import uuid
 import os
 import tempfile
-import shutil
+from pathlib import Path
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 import duckdb
@@ -31,7 +31,8 @@ def upload_dataset(session_id: str, file: UploadFile = File(...), db: Session = 
 
     dataset_id = str(uuid.uuid4())
     bucket_name = settings.DATASET_BUCKET
-    file_path = ""
+    original_filename = os.path.basename(file.filename or "dataset.csv")
+    file_content = None
     
     max_bytes = settings.MAX_FILE_SIZE_MB * 1024 * 1024
     bytes_written = 0
@@ -74,12 +75,11 @@ def upload_dataset(session_id: str, file: UploadFile = File(...), db: Session = 
             except Exception as e:
                 raise HTTPException(status_code=500, detail=f"Failed to upload to GCS: {str(e)}")
         else:
-            # Fallback to local
-            session_dir = os.path.join(settings.upload_dir, session_id)
-            os.makedirs(session_dir, exist_ok=True)
-            local_path = os.path.join(session_dir, f"{dataset_id}.csv")
-            shutil.copy(temp_path, local_path)
-            storage_object_path = local_path
+            # Persist the upload in the database when object storage is not
+            # configured. Render instances have ephemeral filesystems, so a
+            # local-only path would break every dataset after a restart.
+            file_content = Path(temp_path).read_bytes()
+            storage_object_path = f"db://{dataset_id}"
             
     except HTTPException:
         raise
@@ -91,24 +91,25 @@ def upload_dataset(session_id: str, file: UploadFile = File(...), db: Session = 
             
     # Store in DB
     db.execute(
-        text("""INSERT INTO datasets 
-           (dataset_id, session_id, original_filename, storage_object_path, size_bytes, schema_json, profile_json) 
-           VALUES (:did, :sid, :name, :path, :size, :schema, :prof)"""),
+        text("""INSERT INTO datasets
+           (dataset_id, session_id, original_filename, storage_object_path, size_bytes, schema_json, profile_json, file_content)
+           VALUES (:did, :sid, :name, :path, :size, :schema, :prof, :content)"""),
         {
             "did": dataset_id,
             "sid": session_id,
-            "name": file.filename,
+            "name": original_filename,
             "path": storage_object_path,
             "size": bytes_written,
             "schema": json.dumps(schema_info),
-            "prof": "{}"
+            "prof": "{}",
+            "content": file_content,
         }
     )
     db.commit()
     
     return {
         "dataset_id": dataset_id,
-        "original_filename": file.filename,
+        "original_filename": original_filename,
         "schema": schema_info
     }
 
