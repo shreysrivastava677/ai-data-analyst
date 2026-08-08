@@ -1,29 +1,31 @@
-.PHONY: setup up down build logs test format lint
+.PHONY: setup up down build logs test format lint check
+
+COMPOSE ?= docker compose
 
 setup:
-	cp .env.example .env
-	mkdir -p backend/data backend/sessions
-	touch backend/data/.gitkeep backend/sessions/.gitkeep
+	@test -f .env || cp .env.example .env
+	@mkdir -p backend/data backend/data/uploads backend/data/artifacts backend/sessions
+	@touch backend/data/.gitkeep backend/sessions/.gitkeep
 
 up: setup
-	docker-compose up -d
+	$(COMPOSE) up --build -d
 
 down:
-	docker-compose down
+	$(COMPOSE) down
 
 build:
-	docker-compose build
+	$(COMPOSE) build
 
 logs:
-	docker-compose logs -f
+	$(COMPOSE) logs -f
 
 test:
-	cd backend && pytest tests/
+	pytest -q backend/tests frontend/tests
 
 format:
-	cd backend && ruff format app/ tests/
-	cd frontend && ruff format .
+	ruff format backend frontend
 
 lint:
-	cd backend && ruff check app/ tests/ && mypy app/
-	cd frontend && ruff check .
+	ruff check backend frontend
+
+check: lint test

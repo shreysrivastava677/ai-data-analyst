@@ -1,101 +1,145 @@
-# AI Data Analyst 📊
+# AI Data Analyst
 
-An AI-powered CSV analytics platform built with FastAPI, Streamlit, DuckDB, PostgreSQL, and Google Gemini. Upload a CSV, ask natural-language questions, and receive data summaries, SQL-backed answers, Pandas insights, and interactive Plotly charts.
+[![CI](https://github.com/shreysrivastava677/ai-data-analyst/actions/workflows/ci.yml/badge.svg)](https://github.com/shreysrivastava677/ai-data-analyst/actions/workflows/ci.yml)
+[![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Live Demo](https://img.shields.io/badge/Live_Demo-Open-22C55E)](https://ai-data-analyst-frontend-lwc2.onrender.com)
 
-## 🌐 Live Demo
+An AI-powered CSV analytics platform built with FastAPI, Streamlit, DuckDB, PostgreSQL, and Google Gemini. Upload a CSV, ask natural-language questions, and receive SQL-backed answers, tabular results, and interactive charts.
 
-### [Open AI Data Analyst →](https://ai-data-analyst-frontend-lwc2.onrender.com)
+## Live demo
 
-No installation or account is required. Wait for **✅ Backend Connected**, upload your own CSV using **Browse files**, then choose a Quick Start analysis or ask a natural-language question in the chat box.
+**[Open AI Data Analyst](https://ai-data-analyst-frontend-lwc2.onrender.com)**
 
-> Render may take a few seconds to wake the services after a period of inactivity. Avoid uploading confidential data unless you have reviewed the deployment's privacy and retention policy.
+No installation or account is required. Wait for **Backend Connected**, upload a CSV with **Browse files**, then select a Quick Start action or ask a question in the chat box.
 
-## 🚀 Features
-- **Conversational Analytics**: Ask complex analytical questions in plain English.
-- **Deterministic Charting**: Automatically selects and renders the most appropriate interactive chart (Bar, Line, Pie, Scatter, Histogram).
-- **Secure Sandboxing**: Executes generated SQL queries inside an in-memory DuckDB sandbox with strict AST validation (preventing `DROP`, `INSERT`, etc.) and a 1GB memory limit.
-- **Explainable AI**: Every answer includes collapsible views of the generated Analysis Plan, SQL Code, and Pandas equivalency.
-- **Premium UI**: Built on Streamlit with custom sleek dark-mode aesthetics, quick-start templates, and robust error boundaries.
+> Render's free services may need a short cold-start period. Do not upload confidential or regulated data to the public demo.
 
-## 🏗️ Architecture
-- **Frontend**: Streamlit (Python 3.11)
-- **Backend API**: FastAPI (Python 3.11)
-- **Data Engine**: DuckDB (In-memory analytical execution)
-- **State Management**: PostgreSQL in production; SQLite is supported locally
-- **Upload Persistence**: Database-backed CSV storage by default, or Google Cloud Storage when configured
-- **LLM Provider**: Google Gemini (`gemini-1.5-flash` or `pro`)
+## Capabilities
 
-## 🛠️ Quick Start (Docker)
+- Natural-language analysis across uploaded CSV datasets
+- Deterministic summary, trend, anomaly, and data-quality actions
+- SQL generation with AST validation and read-only DuckDB execution
+- Interactive Plotly charts and downloadable result tables
+- Explainable output with generated SQL and Pandas equivalents
+- Restart-safe sessions and uploaded datasets in production
+- Docker-based local development and Render Blueprint deployment
 
-The easiest way to run the AI Data Analyst is using Docker Compose.
+## Architecture
 
-### 1. Prerequisites
-- [Docker](https://docs.docker.com/get-docker/) installed.
-- A [Google Gemini API Key](https://aistudio.google.com/app/apikey).
-
-### 2. Configure Environment Variables
-Before launching the containers, create a `.env` file in the root directory and add your API key:
-
-```text
-GOOGLE_API_KEY=your-api-key-here
-APP_API_KEY=use-a-long-random-value-here
+```mermaid
+flowchart LR
+    UI["Streamlit UI"] --> API["FastAPI"]
+    API --> DB["PostgreSQL / SQLite"]
+    API --> SQL["DuckDB sandbox"]
+    API --> LLM["Google Gemini"]
 ```
 
-Docker Compose will automatically read this `.env` file when starting the services.
-The same `APP_API_KEY` is injected into the frontend and backend as a
-server-to-server credential, so users are not prompted again after a reconnect.
+| Component | Responsibility |
+| --- | --- |
+| `frontend/` | Streamlit chat, uploads, tables, and charts |
+| `backend/` | FastAPI endpoints, sessions, query planning, and execution |
+| PostgreSQL / SQLite | Session and dataset persistence |
+| DuckDB | Sandboxed analytical SQL execution |
+| Google Gemini | Schema-aware analysis planning |
+| `render.yaml` | Backend, frontend, and PostgreSQL deployment on Render |
 
-## ☁️ Render Blueprint
+## Quick start
 
-`render.yaml` provisions the backend, frontend, and a free PostgreSQL database.
-It also generates one private `SERVICE_API_KEY` in the backend and references
-that value from the frontend, preventing credential drift and user-facing API
-key prompts. Only `GEMINI_API_KEY` must be supplied manually.
+### Prerequisites
 
-After the first Blueprint sync, both services deploy on every commit to `main`.
-Render probes `/health` for liveness, while the frontend checks `/ready` before
-allowing uploads or analysis. Sessions and uploaded CSV bytes remain available
-across service restarts through PostgreSQL.
+- Docker with Docker Compose
+- A [Google Gemini API key](https://aistudio.google.com/app/apikey)
 
-### 3. Launch the Stack
-From the root directory of this repository, run:
+### Run with Docker
+
 ```bash
-docker-compose up --build
+cp .env.example .env
+# Add GEMINI_API_KEY and replace APP_API_KEY in .env
+docker compose up --build
 ```
 
-### 4. Access the Application
-Once the containers are running:
-- **Frontend UI**: [http://localhost:8501](http://localhost:8501)
-- **Backend Swagger API Docs**: [http://localhost:8000/docs](http://localhost:8000/docs)
+Open:
 
-## 🔒 Security & Privacy
-This application is designed with security in mind:
-- **No Data Exfiltration**: Only the *schema* of your uploaded CSV is sent to the LLM for query planning. The raw data *never* leaves your machine.
-- **Strict AST Validation**: Generated SQL is parsed using `sqlglot`. If it contains any potentially destructive commands, the backend rejects it before execution.
-- **Resource Constraints**: Queries are hard-limited to 5,000 rows and memory-bounded to prevent local OOM (Out-of-Memory) crashes on complex groupings.
-- **Sanitized Errors**: Backend stack traces are isolated. The frontend only receives clean, user-friendly warnings.
+- Frontend: [http://localhost:8501](http://localhost:8501)
+- API documentation: [http://localhost:8000/docs](http://localhost:8000/docs)
+- Backend health: [http://localhost:8000/health](http://localhost:8000/health)
 
-## 📚 Development
-To run the services natively without Docker:
+You can also use `make setup` followed by `make up`. The setup target preserves an existing `.env` file.
 
-**Backend:**
+## Configuration
+
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | Yes | Google Gemini API credential |
+| `LLM_MODEL` | No | Gemini model; defaults to `gemini-2.0-flash` |
+| `APP_API_KEY` | Local Docker | Shared internal frontend-to-backend credential |
+| `SERVICE_API_KEY` | Render | Generated internal service credential |
+| `DATABASE_URL` | No | PostgreSQL or SQLite connection string |
+| `MAX_FILES_PER_SESSION` | No | Upload limit per session |
+| `MAX_FILE_SIZE_MB` | No | Maximum CSV size |
+| `SESSION_TTL_HOURS` | No | Session lifetime |
+| `QUERY_TIMEOUT_SECONDS` | No | Query execution timeout |
+
+Never commit a real `.env` file or API key.
+
+## Development
+
+Install the Python dependencies:
+
 ```bash
-cd backend
-pip install -r requirements.txt
-uvicorn app.main:app --reload
+python -m pip install -r backend/requirements.txt -r frontend/requirements.txt
 ```
 
-**Frontend:**
+Run the backend from the repository root:
+
 ```bash
-cd frontend
-pip install -r requirements.txt
+PYTHONPATH=backend uvicorn app.main:app --reload --port 8000
+```
+
+Run the frontend in another terminal:
+
+```bash
 export BACKEND_URL=http://localhost:8000
-streamlit run app.py
+export APP_API_KEY=replace-with-the-same-value-from-env
+streamlit run frontend/app.py
 ```
 
-## © Copyright and Ownership
+Quality checks:
+
+```bash
+make lint
+make test
+# or run both
+make check
+```
+
+CI runs Ruff, backend tests, and frontend resilience tests for every pull request and every push to `main`.
+
+## Deployment
+
+### Render
+
+`render.yaml` provisions the backend, frontend, and PostgreSQL database. Set `GEMINI_API_KEY` in the Render dashboard; Render generates and shares the internal service credential. Both services deploy from `main`.
+
+### Google Cloud Run
+
+The `setup_gcp.*` and `deploy_gcp.*` scripts provide Bash and PowerShell workflows for Google Cloud setup and deployment.
+
+## Security and data handling
+
+- Generated SQL is parsed and validated before execution.
+- Analytical queries are read-only, row-limited, memory-bounded, and time-limited.
+- Uploaded CSV files are transmitted to the configured backend and may be persisted by the configured database or object storage for session recovery.
+- Raw CSV rows are not intentionally included in Gemini planning requests; schema and question context are used for planning.
+- The public demo is not intended for secrets, personal data, or regulated datasets.
+- Report security concerns using the process in [SECURITY.md](SECURITY.md).
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+
+## License and ownership
 
 Copyright © 2026 **Shrey Srivastava, B.Tech AIML**. All rights reserved.
 
-This project is created, owned, and maintained by **Shrey Srivastava**.
-
+This repository is source-available for evaluation and portfolio review. See [LICENSE](LICENSE) for terms.
