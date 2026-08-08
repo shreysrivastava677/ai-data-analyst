@@ -329,28 +329,37 @@ elif not st.session_state.dataset_id:
         """
     )
 else:
-    # Quick Start Buttons if no messages yet
-    if len(st.session_state.messages) == 0:
-        st.markdown("### Quick Start")
-        col1, col2, col3, col4 = st.columns(4)
-        
-        def run_quick_action(action, prompt_text):
-            st.session_state.pending_quick_action = action
-            st.session_state.initial_prompt = prompt_text
-            
-        if col1.button("📊 Show me a summary of this data"):
-            run_quick_action("summary", "Show me a summary of this data")
-            st.rerun()
-        if col2.button("📈 Are there any trends?"):
-            run_quick_action("trend", "Are there any trends over time?")
-            st.rerun()
-        if col3.button("🚨 Detect anomalies"):
-            run_quick_action("anomaly", "Detect anomalies in this dataset")
-            st.rerun()
-        if col4.button("🧹 Data Quality Checks"):
-            run_quick_action("quality", "Run data quality checks on this dataset")
-            st.rerun()
-        st.divider()
+    # Keep Quick Start actions mounted after the first answer. Streamlit button
+    # callbacks run before the automatic rerun, so no extra st.rerun() is
+    # needed and every displayed button remains actionable.
+    st.markdown("### Quick Start")
+    col1, col2, col3, col4 = st.columns(4)
+
+    def queue_quick_action(action, prompt_text):
+        st.session_state.pending_quick_action = action
+        st.session_state.initial_prompt = prompt_text
+
+    col1.button(
+        "📊 Show me a summary of this data",
+        on_click=queue_quick_action,
+        args=("summary", "Show me a summary of this data"),
+    )
+    col2.button(
+        "📈 Are there any trends?",
+        on_click=queue_quick_action,
+        args=("trend", "Are there any trends over time?"),
+    )
+    col3.button(
+        "🚨 Detect anomalies",
+        on_click=queue_quick_action,
+        args=("anomaly", "Detect anomalies in this dataset"),
+    )
+    col4.button(
+        "🧹 Data Quality Checks",
+        on_click=queue_quick_action,
+        args=("quality", "Run data quality checks on this dataset"),
+    )
+    st.divider()
 
     # Display Chat History
     for msg in st.session_state.messages:
