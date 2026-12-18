@@ -645,7 +645,7 @@ def quick_analysis(session_id: str, req: QuickActionRequest, db: Session = Depen
 
         if valid_df.empty:
             return {
-                "answer": f"Could not parse valid dates from **{time_col}** for trend analysis. Please ensure the column uses a standard date format (e.g., YYYY-MM-DD).",
+                "answer": f"Trend analysis requires a date/time column with valid dates. Could not parse valid dates from **{time_col}**.",
                 "preview_rows": [],
                 "chart": None,
                 "row_count": 0,
