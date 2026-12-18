@@ -6,12 +6,15 @@ import json
 import math
 import re
 import time
+from datetime import date, datetime
+from decimal import Decimal
+from uuid import UUID
 import numpy as np
 import pandas as pd
 from app.core.database import get_db
-from app.contracts.analysis import AnalysisPlan, FilterSpec, ChartSpec
+from app.contracts.analysis import AnalysisPlan
 from app.llm.planner import generate_plan
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Literal
 from app.tools.anomalies import detect_anomalies
 from app.tools.insights import generate_insights
@@ -27,9 +30,9 @@ router = APIRouter()
 
 
 class AskRequest(BaseModel):
-    question: str
-    dataset_ids: list[str]
-    history: list[dict] = []
+    question: str = Field(min_length=1, max_length=4000)
+    dataset_ids: list[str] = Field(min_length=1, max_length=5)
+    history: list[dict] = Field(default_factory=list, max_length=20)
 
 
 class QuickActionRequest(BaseModel):
@@ -42,7 +45,7 @@ class QuickActionRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 def sanitize_for_json(obj):
-    """Recursively convert NaN/Inf, Pandas NA/Timestamp, and NumPy scalars into JSON-safe values."""
+    """Recursively convert NaN/Inf, Pandas NA/Timestamp, Decimal/UUID, and NumPy scalars into JSON-safe values."""
     if obj is None or obj is pd.NA or obj is pd.NaT:
         return None
     if isinstance(obj, float):
@@ -56,6 +59,12 @@ def sanitize_for_json(obj):
         return bool(obj)
     if isinstance(obj, pd.Timestamp):
         return obj.isoformat()
+    if isinstance(obj, (datetime, date)):
+        return obj.isoformat()
+    if isinstance(obj, Decimal):
+        return float(obj)
+    if isinstance(obj, UUID):
+        return str(obj)
     if isinstance(obj, dict):
         return {k: sanitize_for_json(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
@@ -64,13 +73,20 @@ def sanitize_for_json(obj):
 
 
 @contextmanager
-def localize_datasets(dataset_map: dict[str, str]):
-    """Downloads GCS files to local temp files, yielding a new dataset map, and deletes them after."""
+def localize_datasets(dataset_map: dict[str, dict | str]):
+    """Materialize GCS, database-backed, or legacy local dataset sources."""
     local_map = {}
     temp_files = []
     try:
         storage_client = None
-        for did, path in dataset_map.items():
+        for did, source in dataset_map.items():
+            if isinstance(source, str):
+                path = source
+                content = None
+            else:
+                path = source["storage_object_path"]
+                content = source.get("file_content")
+
             if path.startswith("gs://"):
                 if not storage_client:
                     storage_client = storage.Client()
@@ -84,7 +100,25 @@ def localize_datasets(dataset_map: dict[str, str]):
                 blob.download_to_filename(temp_path)
                 local_map[did] = temp_path
                 temp_files.append(temp_path)
+            elif path.startswith("db://"):
+                if content is None:
+                    raise APIError(
+                        status_code=410,
+                        error_code="DATASET_CONTENT_MISSING",
+                        message="The dataset content is unavailable. Please upload the CSV again.",
+                    )
+                fd, temp_path = tempfile.mkstemp(suffix=".csv")
+                with os.fdopen(fd, "wb") as temp_file:
+                    temp_file.write(bytes(content))
+                local_map[did] = temp_path
+                temp_files.append(temp_path)
             else:
+                if not os.path.exists(path):
+                    raise APIError(
+                        status_code=410,
+                        error_code="DATASET_CONTENT_MISSING",
+                        message="The dataset file was lost during a service restart. Please upload the CSV again.",
+                    )
                 local_map[did] = path
         yield local_map
     finally:
@@ -298,7 +332,7 @@ def _select_chart(plan: AnalysisPlan, row_count: int) -> dict | None:
 def run_analysis(session_id: str, plan: AnalysisPlan, db: Session = Depends(get_db)):
     """Execute a pre-built AnalysisPlan (no LLM call)."""
     placeholders = ",".join(f":d{i}" for i in range(len(plan.dataset_ids)))
-    query = f"SELECT dataset_id, storage_object_path, schema_json FROM datasets WHERE session_id = :sid AND dataset_id IN ({placeholders})"
+    query = f"SELECT dataset_id, storage_object_path, file_content, schema_json FROM datasets WHERE session_id = :sid AND dataset_id IN ({placeholders})"
 
     params = {"sid": session_id}
     for i, did in enumerate(plan.dataset_ids):
@@ -309,7 +343,13 @@ def run_analysis(session_id: str, plan: AnalysisPlan, db: Session = Depends(get_
     if len(datasets) != len(plan.dataset_ids):
         raise APIError(status_code=400, error_code="BAD_REQUEST", message="One or more datasets not found in this session.")
 
-    dataset_map = {row["dataset_id"]: row["storage_object_path"] for row in datasets}
+    dataset_map = {
+        row["dataset_id"]: {
+            "storage_object_path": row["storage_object_path"],
+            "file_content": row["file_content"],
+        }
+        for row in datasets
+    }
 
     allowed_cols: set[str] = set()
     for row in datasets:
@@ -358,7 +398,7 @@ def run_analysis(session_id: str, plan: AnalysisPlan, db: Session = Depends(get_
                 "row_count": len(records),
                 "warnings": warnings,
             })
-        except ValueError as ve:
+        except ValueError:
             raise APIError(status_code=400, error_code="BAD_REQUEST", message="Your request could not be processed due to a validation error.")
 
 
@@ -366,7 +406,7 @@ def run_analysis(session_id: str, plan: AnalysisPlan, db: Session = Depends(get_
 def ask_question(session_id: str, req: AskRequest, db: Session = Depends(get_db)):
     """Accept a natural-language question, plan via LLM, compile & execute."""
     placeholders = ",".join(f":d{i}" for i in range(len(req.dataset_ids)))
-    query = f"SELECT dataset_id, storage_object_path, schema_json FROM datasets WHERE session_id = :sid AND dataset_id IN ({placeholders})"
+    query = f"SELECT dataset_id, storage_object_path, file_content, schema_json FROM datasets WHERE session_id = :sid AND dataset_id IN ({placeholders})"
 
     params = {"sid": session_id}
     for i, did in enumerate(req.dataset_ids):
@@ -382,7 +422,10 @@ def ask_question(session_id: str, req: AskRequest, db: Session = Depends(get_db)
     allowed_cols: set[str] = set()
 
     for row in datasets:
-        dataset_map[row["dataset_id"]] = row["storage_object_path"]
+        dataset_map[row["dataset_id"]] = {
+            "storage_object_path": row["storage_object_path"],
+            "file_content": row["file_content"],
+        }
         schema = json.loads(row["schema_json"])
         dataset_schemas.append({
             "dataset_id": row["dataset_id"],
@@ -490,6 +533,8 @@ def ask_question(session_id: str, req: AskRequest, db: Session = Depends(get_db)
                         "warnings": warnings,
                     })
 
+        except APIError:
+            raise
         except Exception as e:
             last_error = e
             err_msg = str(e)
@@ -520,15 +565,18 @@ def ask_question(session_id: str, req: AskRequest, db: Session = Depends(get_db)
 @router.post("/{session_id}/quick")
 def quick_analysis(session_id: str, req: QuickActionRequest, db: Session = Depends(get_db)):
     """Handle deterministic quick actions like summary, trend, and anomaly."""
-    query = "SELECT storage_object_path FROM datasets WHERE session_id = :sid AND dataset_id = :did"
+    query = "SELECT storage_object_path, file_content FROM datasets WHERE session_id = :sid AND dataset_id = :did"
     row = db.execute(text(query), {"sid": session_id, "did": req.dataset_id}).mappings().fetchone()
 
     if not row:
         raise APIError(status_code=400, error_code="BAD_REQUEST", message="Dataset not found.")
 
-    file_path = row["storage_object_path"]
+    source = {
+        "storage_object_path": row["storage_object_path"],
+        "file_content": row["file_content"],
+    }
 
-    with localize_datasets({req.dataset_id: file_path}) as local_map:
+    with localize_datasets({req.dataset_id: source}) as local_map:
         local_path = local_map[req.dataset_id]
         try:
             df = pd.read_csv(local_path)
