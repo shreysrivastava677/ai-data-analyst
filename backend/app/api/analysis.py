@@ -571,11 +571,22 @@ def ask_question(session_id: str, req: AskRequest, db: Session = Depends(get_db)
 @router.post("/{session_id}/quick")
 def quick_analysis(session_id: str, req: QuickActionRequest, db: Session = Depends(get_db)):
     """Handle deterministic quick actions like summary, trend, and anomaly."""
+    session_exists = db.execute(
+        text("SELECT 1 FROM sessions WHERE session_id = :sid"),
+        {"sid": session_id},
+    ).fetchone()
+    if not session_exists:
+        raise APIError(
+            status_code=404,
+            error_code="SESSION_NOT_FOUND",
+            message="Session not found. Please start a new session and upload your CSV again.",
+        )
+
     query = "SELECT storage_object_path, file_content FROM datasets WHERE session_id = :sid AND dataset_id = :did"
     row = db.execute(text(query), {"sid": session_id, "did": req.dataset_id}).mappings().fetchone()
 
     if not row:
-        raise APIError(status_code=400, error_code="BAD_REQUEST", message="Dataset not found.")
+        raise APIError(status_code=404, error_code="DATASET_NOT_FOUND", message="Dataset not found.")
 
     source = {
         "storage_object_path": row["storage_object_path"],
@@ -625,15 +636,24 @@ def quick_analysis(session_id: str, req: QuickActionRequest, db: Session = Depen
     time_col = time_cols[0]
     num_col = numeric_cols[0]
 
-    try:
-        df[time_col] = pd.to_datetime(df[time_col])
-    except Exception:
-        pass
+    parsed_dates = pd.to_datetime(df[time_col], errors="coerce")
 
     if req.action == "trend":
-        df = df.set_index(time_col)
-        monthly = df[num_col].resample('M').sum().reset_index()
-        monthly[time_col] = monthly[time_col].dt.strftime('%Y-%m')
+        valid_df = df.copy()
+        valid_df[time_col] = parsed_dates
+        valid_df = valid_df.dropna(subset=[time_col, num_col])
+
+        if valid_df.empty:
+            return {
+                "answer": f"Could not parse valid dates from **{time_col}** for trend analysis. Please ensure the column uses a standard date format (e.g., YYYY-MM-DD).",
+                "preview_rows": [],
+                "chart": None,
+                "row_count": 0,
+            }
+
+        valid_df = valid_df.set_index(time_col)
+        monthly = valid_df[num_col].resample("ME").sum().reset_index()
+        monthly[time_col] = monthly[time_col].dt.strftime("%Y-%m")
 
         records = monthly.to_dict(orient="records")
         chart = {
@@ -652,14 +672,14 @@ def quick_analysis(session_id: str, req: QuickActionRequest, db: Session = Depen
         })
 
     if req.action == "anomaly":
-        df = df.dropna(subset=[num_col])
+        df = df.dropna(subset=[num_col]).copy()
         Q1 = df[num_col].quantile(0.25)
         Q3 = df[num_col].quantile(0.75)
         IQR = Q3 - Q1
         lower = Q1 - 1.5 * IQR
         upper = Q3 + 1.5 * IQR
 
-        anomalies = df[(df[num_col] < lower) | (df[num_col] > upper)]
+        anomalies = df[(df[num_col] < lower) | (df[num_col] > upper)].copy()
         anomalies[time_col] = anomalies[time_col].astype(str)
 
         if anomalies.empty:
