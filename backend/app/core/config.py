@@ -21,7 +21,8 @@ class Settings(BaseSettings):
     APP_API_KEY: str = ""
     GEMINI_API_KEY: str = ""
     GOOGLE_API_KEY: str = ""
-    LLM_MODEL: str = "gemini-2.0-flash"
+    LLM_MODEL: str = "gemini-3.8-flash"
+
     
     # Application limits
     MAX_FILES_PER_SESSION: int = 5

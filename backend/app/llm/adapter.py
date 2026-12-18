@@ -18,10 +18,23 @@ def generate_structured_response(messages: list, response_format: type) -> any:
     system_msg = next((m["content"] for m in messages if m["role"] == "system"), "")
     user_msg = next((m["content"] for m in messages if m["role"] == "user"), "")
     
-    schema_str = json.dumps(response_format.model_json_schema(), indent=2)
-    
+    schema = response_format.model_json_schema()
+
+    def remove_defaults(d):
+        if isinstance(d, dict):
+            if 'default' in d:
+                del d['default']
+            for v in d.values():
+                remove_defaults(v)
+        elif isinstance(d, list):
+            for v in d:
+                remove_defaults(v)
+
+    remove_defaults(schema)
+    schema_str = json.dumps(schema, indent=2)
+
     prompt = f"System Instructions:\n{system_msg}\n\nYou MUST respond with ONLY valid JSON that strictly matches this JSON Schema:\n{schema_str}\n\nUser Question:\n{user_msg}"
-    
+
     # Retry up to 3 times for rate limit errors
     last_error = None
     for attempt in range(3):
@@ -31,7 +44,7 @@ def generate_structured_response(messages: list, response_format: type) -> any:
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
-                    response_schema=response_format,
+                    response_schema=schema,
                     temperature=0.0
                 )
             )
