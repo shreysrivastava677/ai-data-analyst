@@ -222,12 +222,18 @@ def _generate_pandas_code(plan: AnalysisPlan) -> str:
             if isinstance(val, str) and f.operator != "in":
                 val = f"'{val}'"
 
-            if f.operator == "eq": filter_strs.append(f"(df['{f.column}'] == {val})")
-            elif f.operator == "ne": filter_strs.append(f"(df['{f.column}'] != {val})")
-            elif f.operator == "gt": filter_strs.append(f"(df['{f.column}'] > {val})")
-            elif f.operator == "gte": filter_strs.append(f"(df['{f.column}'] >= {val})")
-            elif f.operator == "lt": filter_strs.append(f"(df['{f.column}'] < {val})")
-            elif f.operator == "lte": filter_strs.append(f"(df['{f.column}'] <= {val})")
+            if f.operator == "eq":
+                filter_strs.append(f"(df['{f.column}'] == {val})")
+            elif f.operator == "ne":
+                filter_strs.append(f"(df['{f.column}'] != {val})")
+            elif f.operator == "gt":
+                filter_strs.append(f"(df['{f.column}'] > {val})")
+            elif f.operator == "gte":
+                filter_strs.append(f"(df['{f.column}'] >= {val})")
+            elif f.operator == "lt":
+                filter_strs.append(f"(df['{f.column}'] < {val})")
+            elif f.operator == "lte":
+                filter_strs.append(f"(df['{f.column}'] <= {val})")
             elif f.operator == "in":
                 vals = [v.strip() for v in str(f.value).split(",")]
                 filter_strs.append(f"(df['{f.column}'].isin({vals}))")
